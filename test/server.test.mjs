@@ -249,7 +249,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     capabilities: {},
     clientInfo: { name: "figma-bridge-test", version: "1.0.0" },
   });
-  assert.equal(initialized.serverInfo.version, "0.14.1");
+  assert.equal(initialized.serverInfo.version, "0.14.2");
   assert.match(initialized.instructions, /figma_prepare_review/);
   assert.match(initialized.instructions, /figma_apply_copy_updates/);
   rpc.notify("notifications/initialized");
@@ -352,7 +352,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   const connected = await postJson(`${baseUrl}/v1/connect`, {
     sessionId,
     clientId: "test-client",
-    info: { pluginVersion: "test", capabilities: ["composition-image-audit-v1"], editorType: "figma", pageId: "0:1", pageName: "Campaign", selectionCount: 0 },
+    info: { pluginVersion: "test", capabilities: ["composition-image-audit-v2"], editorType: "figma", pageId: "0:1", pageName: "Campaign", selectionCount: 0 },
   });
   assert.equal(connected.status, 200);
   const status = toolJson(await rpc.request("tools/call", { name: "figma_bridge_status", arguments: {} }));
@@ -384,7 +384,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     capabilities: {},
     clientInfo: { name: "figma-bridge-proxy-test", version: "1.0.0" },
   });
-  assert.equal(proxyInitialized.serverInfo.version, "0.14.1");
+  assert.equal(proxyInitialized.serverInfo.version, "0.14.2");
   proxyRpc.notify("notifications/initialized");
   const proxyStatus = toolJson(await proxyRpc.request("tools/call", { name: "figma_bridge_status", arguments: {} }));
   assert.equal(proxyStatus.connected, true);
@@ -740,7 +740,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
 // Execute the actual transport handlers with controlled timers and no listening socket.
 async function commandHarness() {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
-  const session = { sessionId: "test", info: { capabilities: ["composition-image-audit-v1"] }, queue: [], pending: new Map(), poll: null };
+  const session = { sessionId: "test", info: { capabilities: ["composition-image-audit-v2"] }, queue: [], pending: new Map(), poll: null };
   const timers = new Map();
   let nextId = 0;
   let handler;
@@ -751,7 +751,7 @@ async function commandHarness() {
     operations: new Map(),
     sessions: new Map([["test", session]]),
     replacedSessions: new Map(),
-    compositionImageCapability: "composition-image-audit-v1",
+    compositionImageCapability: "composition-image-audit-v2",
     operationRetentionMs: 60 * 60_000,
     operationHardTimeoutMs: 30 * 60_000,
     activeSessions: () => [session],
@@ -930,6 +930,63 @@ test("a proxy refuses an old owner before sending a tracked command", async () =
       assert.equal((await sandbox.operationStatusForMcp("same-id", true)).state, "running");
     }
   }
+});
+
+test("a lost owner reply retains the recovery ID and retry does not enqueue a duplicate", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  for (const waitForCompletion of [false, true]) {
+    const owner = await commandHarness();
+    let loseReply = true;
+    let generatedIds = 0;
+    const sandbox = {
+      initialBridgeRole: Promise.resolve(), bridgeRole: "proxy", trackedCompositionCapability: "tracked-composition-v1",
+      randomUUID: () => `recovery-${++generatedIds}`,
+      async ownerRequest(path, options) {
+        if (path === "/v1/status") return { bridge: { capabilities: ["tracked-composition-v1"] } };
+        const body = JSON.parse(options.body);
+        if (path === "/v1/mcp-operation-status") return { operation: owner.operationStatus(body.operationId) };
+        const result = await owner.sendTracked({ operationId: body.operationId, waitForCompletion: false });
+        if (loseReply) { loseReply = false; throw new Error("Owner response lost"); }
+        return { result };
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(source.slice(source.indexOf("async function sendTrackedCommand("), source.indexOf("function output(")), sandbox);
+    let recoveryId;
+    await assert.rejects(sandbox.sendTrackedCommand("composeFrame", { elements: [{}] }, { waitForCompletion }), (error) => {
+      assert.equal(error.message, "Owner response lost");
+      recoveryId = error.operationId;
+      assert.equal(recoveryId, "recovery-1");
+      return true;
+    });
+    const retry = await sandbox.sendTrackedCommand("composeFrame", { elements: [{}] }, { waitForCompletion, operationId: recoveryId });
+    assert.equal(retry.operationId, recoveryId);
+    assert.equal(owner.session.queue.length, 1);
+    assert.equal((await sandbox.operationStatusForMcp(recoveryId, true)).state, "queued");
+    owner.replaceSession();
+  }
+});
+
+test("both composition tools include recovery IDs in their error output", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const callbacks = new Map();
+  const sandbox = {
+    server: { registerTool(name, _schema, callback) { callbacks.set(name, callback); } },
+    compositionInputSchema: {},
+    requireCompositionResult: (value) => value,
+    output: (value) => value,
+    compositionCommandInput: (input) => ({ operationId: input.operationId, commandInput: input }),
+    async sendTrackedCommand() { const error = new Error("Reply lost"); error.operationId = "known-operation"; throw error; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(source.indexOf("function structuredFailure("), source.indexOf("function requireCompositionResult("))
+    + source.slice(source.indexOf('server.registerTool("figma_compose_frame"'), source.indexOf('server.registerTool("figma_copy_style_from_node"')), sandbox);
+  for (const callback of callbacks.values()) {
+    const result = await callback({ elements: [{}] });
+    assert.equal(result.isError, true);
+    assert.equal(JSON.parse(result.content[0].text).error.operationId, "known-operation");
+  }
+  assert.equal(callbacks.size, 2);
 });
 
 test("composition completion requires consistent image audit evidence", async () => {

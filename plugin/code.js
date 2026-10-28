@@ -2,7 +2,7 @@ figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });
 
 let bridgeGeneration = 0;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "0.14.1";
+const pluginVersion = "0.14.2";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const mutatingCommands = new Set([
   "moveResizeReparent", "updateText", "setTextCase", "deleteNode", "duplicateNode",
@@ -69,7 +69,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -115,9 +115,11 @@ async function executeWithHeartbeat(sessionId, command) {
   let heartbeatError = null;
   const heartbeat = () => postHeartbeat(sessionId).catch((error) => { heartbeatError = error; });
   await heartbeat();
+  if (isReplacementError(heartbeatError)) throw heartbeatError;
   const timer = setInterval(heartbeat, 10_000);
   try {
     const reportProgress = async (progress) => {
+      if (isReplacementError(heartbeatError)) throw heartbeatError;
       bridgeProgress(command, progress);
       try {
         await postOperationProgress(sessionId, command, progress);
@@ -1125,16 +1127,9 @@ function applyComposedImage(node, element) {
   if (!element.imageSourceNodeId) return null;
   if (!("fills" in node)) throw new Error(`Composed element “${element.key}” cannot accept an image fill.`);
   const source = sceneNode(element.imageSourceNodeId);
-  const paint = cloneValue(imageFill(source));
-  if (element.imageScaleMode) paint.scaleMode = element.imageScaleMode;
-  if (element.imageTransform) {
-    paint.scaleMode = "CROP";
-    paint.imageTransform = element.imageTransform;
-  } else if (paint.scaleMode !== "CROP") {
-    delete paint.imageTransform;
-  }
+  const { paint, adjustment } = copiedImagePaint(source, node, element.imageScaleMode, element.imageTransform);
   node.fills = [paint];
-  return { sourceNodeId: source.id, scaleMode: paint.scaleMode, imageTransform: paint.imageTransform ?? null };
+  return { sourceNodeId: source.id, scaleMode: paint.scaleMode, imageTransform: paint.imageTransform ?? null, adjustment };
 }
 
 function auditComposedImages(elements, byKey) {
@@ -1143,8 +1138,9 @@ function auditComposedImages(elements, byKey) {
   for (const element of required) {
     const node = byKey.get(element.key);
     const fills = node && "fills" in node && node.fills !== figma.mixed ? node.fills : [];
-    const filled = fills.some((fill) => fill.type === "IMAGE" && fill.imageHash);
-    if (!filled) warnings.push({ key: element.key, nodeId: node?.id ?? null, name: element.name, warning: "Required image area has no image fill." });
+    const filled = node && visibilityInfo(figma.currentPage, node).effectiveVisible
+      && fills.some((fill) => fill.type === "IMAGE" && fill.imageHash && fill.visible !== false && (fill.opacity ?? 1) > 0);
+    if (!filled) warnings.push({ key: element.key, nodeId: node?.id ?? null, name: element.name, warning: "Required image area has no visible image fill." });
   }
   return { requiredCount: required.length, filledCount: required.length - warnings.length, warningCount: warnings.length, warnings };
 }
@@ -1162,6 +1158,7 @@ async function composeFrame(input, reportProgress = async () => {}) {
   const root = figma.createFrame();
   const created = [root];
   const byKey = new Map();
+  const imageFillAdjustments = [];
   try {
     await reportProgress({ phase: "root", message: "Creating the native root frame.", current: 8, total: 100, percent: 8 });
     root.name = input.frame.name;
@@ -1194,7 +1191,6 @@ async function composeFrame(input, reportProgress = async () => {}) {
         node.y = element.y;
         await applyVisualStyle(node, element);
         applyAutoLayout(node, { direction: element.layout, itemSpacing: element.itemSpacing, padding: element.padding });
-        applyComposedImage(node, element);
       } else if (element.type === "rectangle") {
         node = figma.createRectangle();
         parent.appendChild(node);
@@ -1203,9 +1199,12 @@ async function composeFrame(input, reportProgress = async () => {}) {
         node.x = element.x;
         node.y = element.y;
         await applyVisualStyle(node, element);
-        applyComposedImage(node, element);
       } else {
         node = await createStyledText(element, parent);
+      }
+      if (element.type !== "text") {
+        const image = applyComposedImage(node, element);
+        if (image?.adjustment) imageFillAdjustments.push({ key: element.key, nodeId: node.id, ...image.adjustment });
       }
       created.push(node);
       byKey.set(element.key, node);
@@ -1231,6 +1230,7 @@ async function composeFrame(input, reportProgress = async () => {}) {
       placement,
       audits,
       imageAudit,
+      imageFillAdjustments,
       exports,
       verificationComplete,
     };
@@ -1482,21 +1482,38 @@ function imageFill(node) {
   return paint;
 }
 
+function aspectRatioChanged(width, height, nextWidth, nextHeight) {
+  const horizontal = nextWidth * height;
+  const vertical = nextHeight * width;
+  return Math.abs(horizontal - vertical) > 1e-6 * Math.max(Math.abs(horizontal), Math.abs(vertical));
+}
+
+function copiedImagePaint(source, target, scaleMode, imageTransform) {
+  const paint = cloneValue(imageFill(source));
+  let adjustment = null;
+  if (!scaleMode && !imageTransform && paint.scaleMode === "CROP"
+    && aspectRatioChanged(source.width, source.height, target.width, target.height)) {
+    paint.scaleMode = "FILL";
+    adjustment = { from: "CROP", to: "FILL", reason: "aspect-ratio-changed" };
+  }
+  if (scaleMode) paint.scaleMode = scaleMode;
+  if (imageTransform) {
+    paint.scaleMode = "CROP";
+    paint.imageTransform = imageTransform;
+  } else if (paint.scaleMode !== "CROP") {
+    delete paint.imageTransform;
+  }
+  return { paint, adjustment };
+}
+
 function copyImageFill(input) {
   const source = sceneNode(input.sourceNodeId);
   const target = sceneNode(input.targetNodeId);
   if (!("fills" in target)) throw new Error("Target node cannot accept image fills.");
-  const paint = cloneValue(imageFill(source));
-  if (input.scaleMode) paint.scaleMode = input.scaleMode;
-  if (input.imageTransform) {
-    paint.scaleMode = "CROP";
-    paint.imageTransform = input.imageTransform;
-  } else if (paint.scaleMode !== "CROP") {
-    delete paint.imageTransform;
-  }
+  const { paint, adjustment } = copiedImagePaint(source, target, input.scaleMode, input.imageTransform);
   target.fills = [paint];
   focus(target);
-  return { sourceNodeId: source.id, mutatedNodeIds: [target.id], target: serializeNode(target), image: { scaleMode: paint.scaleMode, imageTransform: paint.imageTransform ?? null } };
+  return { sourceNodeId: source.id, mutatedNodeIds: [target.id], target: serializeNode(target), image: { scaleMode: paint.scaleMode, imageTransform: paint.imageTransform ?? null, adjustment } };
 }
 
 function decodeBase64(value) {
@@ -1699,9 +1716,7 @@ async function execute(name, input, reportProgress = async () => {}) {
       const nextWidth = input.width ?? node.width;
       const nextHeight = input.height ?? node.height;
       // Compare relative proportions so very narrow/tall images use the same tolerance.
-      const horizontal = nextWidth * node.height;
-      const vertical = nextHeight * node.width;
-      const aspectChanged = Math.abs(horizontal - vertical) > 1e-6 * Math.max(Math.abs(horizontal), Math.abs(vertical));
+      const aspectChanged = aspectRatioChanged(node.width, node.height, nextWidth, nextHeight);
       const fills = "fills" in node && node.fills !== figma.mixed ? node.fills : null;
       const resetCropFills = aspectChanged && fills?.some((paint) => paint.type === "IMAGE" && paint.scaleMode === "CROP");
       const originalFills = resetCropFills ? cloneValue(fills) : null;

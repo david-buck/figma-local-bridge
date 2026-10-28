@@ -39,7 +39,11 @@ In **0.13.1**, the review call gathers copy and overflow results in one packaged
 
 Use `figma_start_composition` when a board may take a while. It returns an operation ID immediately; `figma_operation_status` reports the current phase and percentage, then the verified result. Reusing the same operation ID resumes that request instead of creating a duplicate.
 
-Composed frames and rectangles can copy an existing Figma image fill with `imageSourceNodeId`. Mark an expected image area with `imageRequired: true`; an empty required area makes `verificationComplete` false and prevents the previous layout from being archived.
+If a response is lost, the error includes the recovery ID. Check it before retrying. Operation history lives in memory; after a bridge restart, inspect the document if that ID is no longer known.
+
+Composed frames and rectangles can copy an existing Figma image fill with `imageSourceNodeId`. Mark an expected image area with `imageRequired: true`; a missing, hidden or transparent required image makes `verificationComplete` false and prevents the previous layout from being archived.
+
+When an inherited CROP image is copied into a differently proportioned area, it switches to centered FILL to keep its proportions. Explicit crop modes and transforms remain your choice. The result reports automatic adjustments so you can review the focal point.
 
 ## Update or test
 

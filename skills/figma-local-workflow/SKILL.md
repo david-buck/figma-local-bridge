@@ -45,6 +45,8 @@ Comments use Figma's REST API rather than the live plugin connection. Canvas too
 
 Use the bridge for deterministic mechanics: frame geometry, hierarchy, components, named styles, text bounds, overflow, alignment and mutations. Use this skill for editorial hierarchy, page purpose, content density, print-reading judgement and deciding when an image review is worth its cost.
 
+Use Figma sections to organise a working board, exploration or reference area. Reserve frames for actual design surfaces, reusable layout containers, clipping regions or content that needs its own coordinate system; do not wrap a board in an otherwise empty frame just for organisation.
+
 Reference boards and new canvas areas must use native Figma structure: create a `SECTION` with `figma_create_section`, then place native frames, components and editable text inside it. Never use an imported SVG group as a board, panel system, UI layout, or editable label. Reserve `figma_import_svg` for approved logos, icons and isolated vector artwork.
 
 Do not ask image output to prove routine text updates. Treat text bounds, re-read copy and overflow results as sufficient unless a change may alter adjacent elements, column balance, image relationship or hierarchy. Prefer one targeted screenshot over a PNG export when a visual check is necessary.
@@ -64,12 +66,13 @@ Treat the bridge preference store as explicit per-user memory, not automatic lea
 
 ## Delegated copy preparation
 
-Use a capable subagent for copy analysis or source-to-Figma diffing when it will reduce context cost, especially across several pages. Do this *before* the live bridge session.
+Use a capable, cost-efficient subagent for copy analysis or source-to-Figma diffing when it will reduce context cost, especially across several pages. Prepare and review the diff before mutations; the lead may capture read-only Figma snapshots first.
 
-- Give the subagent the source copy and a compact, already-captured Figma copy snapshot with frame IDs and text-node IDs.
+- The lead defines the authoritative direction, page scope, source-of-truth order, and any claims or internal notes that must remain unchanged.
+- Give the subagent that task packet, the latest source copy, and a compact Figma copy snapshot with frame IDs and text-node IDs. Escalate ambiguous hierarchy, compliance claims, brand judgement or source conflicts to a stronger model or the lead.
 - Ask it to return a narrow diff packet: frame ID, node ID, exact current text, replacement text and a one-line rationale. Omit unchanged nodes.
 - Keep the subagent read-only. It must not call the local bridge, edit the Figma file, or perform visual verification.
-- The primary agent owns the live bridge connection, makes all mutations serially, and verifies the rendered result.
+- The lead reviews the proposed wording, owns the live bridge connection, makes all mutations serially, and verifies the result. Never apply a subagent's text blindly.
 
 The bridge has one live plugin connection and Figma mutations are serial. Delegation improves preparation quality and token use; it does not make the live write path parallel or safer.
 
@@ -89,6 +92,8 @@ Use this flow only after the user identifies which source is authoritative and t
 ### Timeout recovery
 
 For a tracked composition, keep its operation ID and call `figma_operation_status` after interruption or caller timeout. If it is queued or running, wait; if it succeeded, use the returned result; if it failed, diagnose that error. Reuse the same operation ID to resume the request and never start a duplicate while its outcome remains available or unknown.
+
+Recovery IDs are also included in composition error responses. If status reports no operation for that ID, inspect the affected document before starting again; a restarted bridge may have lost its in-memory history. An unknown outcome always requires inspection, not a new blind composition.
 
 For an untracked mutation batch, do not retry immediately. Reconnect the plugin if needed, then re-read the affected visible text and determine which updates landed. Apply only the remaining changes with fresh `expectedText` guards. Do not create an alternate frame, hide the old one or issue a second blind batch to recover.
 
@@ -125,13 +130,15 @@ Use this deterministic flow when replacing an existing brochure page or artboard
 - Preserve design-system linkage. Prefer `figma_create_component_instance`, `figma_apply_design_style`, and bound variables over detached copies or hand-built imitations.
 - Use `figma_update_text` only for an identified text node. If the intended change is presentation-only casing, do not call it; call `figma_set_text_case` and verify that the stored characters remain unchanged. Use structural tools only after inspecting hierarchy and bounds.
 - Make small, reversible batches and verify each batch before continuing.
+- For frame or layer renaming, use a dedicated rename tool when available. Otherwise, when native Figma UI control is available, select verified IDs with `figma_set_selection` and use the native rename UI (`Cmd+R` on macOS). Inspect the full multi-layer rename preview and verify every ID-to-name mapping; rename individually when the preview is ambiguous. Re-read `figma_list_artboards` after each batch. If neither path is available, report the missing capability.
 - For copy-only work, overwrite the existing visible text layers. Do not create duplicate layouts, hide existing layers, or reduce old nodes to zero opacity. Use replacement/archival only for an explicitly requested layout change, and state the result clearly.
 - Prefer `figma_archive_nodes` or `figma_supersede_layout` over opacity-zero superseded layers. Archive only explicit siblings and always record the replacement when one exists.
 - Use `figma_start_composition` plus `figma_operation_status` for a potentially slow board. Use `figma_compose_frame` for a bounded composition that is expected to finish within the blocking call. Treat text, export, and required-image audits as completion evidence.
 - Reuse an existing approved Figma image with a composed element's `imageSourceNodeId`. Mark visually necessary image areas with `imageRequired: true`; never call a board finished or archive its predecessor while `imageAudit.warningCount` is non-zero.
 - Before placing a new section or top-level frame, inspect canvas bounds and collision-check the proposed rectangle. After placement, collision-check the actual node and visually inspect any uncertain adjacency; coordinate assumptions alone are not verification.
 - Use `figma_place_local_image` only for an absolute local image path the user explicitly placed in scope or an HTTPS image URL the user explicitly approved. URL fetches are limited to public IP destinations, revalidated across at most five redirects, capped at 25 MB, and checked by image signature. Prefer `figma_copy_image_fill` when an approved image already exists in Figma.
-- Place images at their intended final dimensions before applying custom crops. If a CROP-filled node is resized to a different aspect ratio, the bridge switches that fill to centered FILL to prevent distortion and reports the change; review the new crop if the original focal point matters.
+- Place images at their intended final dimensions before applying custom crops. Resizing a CROP-filled node to a different aspect ratio switches it to centered FILL. Composition and image-copy tools also normalise an inherited CROP when source and target proportions differ, unless an explicit crop mode or transform was supplied. Review reported adjustments and the focal point afterwards; do not assume the old custom crop survives.
+- A required image must be visible: hidden or transparent image paints, elements and ancestors fail the image audit and preserve the previous layout. Inspect warnings before calling a replacement complete.
 - Delete only a clearly stray element that the user identified. Otherwise preserve it, including superseded or hidden elements.
 - Use `figma_screenshot` for a targeted, one-off visual check. Use `figma_export_frame_png` only for a full-page/layout review, imagery, comparison or an artefact that needs to be retained; do not export routine copy-only changes.
 - Keep bridge calls serial and in one task. A newer open plugin deliberately takes over the single local connection; the displaced plugin stops retrying.

@@ -19,9 +19,9 @@ const replacedSessionRetentionMs = 5 * 60_000;
 const proxyHealthIntervalMs = 2_000;
 const operationRetentionMs = 60 * 60_000;
 const operationHardTimeoutMs = 30 * 60_000;
-const bridgeVersion = "0.14.1";
+const bridgeVersion = "0.14.2";
 const trackedCompositionCapability = "tracked-composition-v1";
-const compositionImageCapability = "composition-image-audit-v1";
+const compositionImageCapability = "composition-image-audit-v2";
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -743,23 +743,23 @@ async function sendCommand(name, input, timeoutMs = 30_000) {
 }
 
 async function sendTrackedCommand(name, input, options = {}) {
-  await initialBridgeRole;
-  if (bridgeRole === "owner") return sendTrackedLocalCommand(name, input, options);
-  await requireTrackedOwner();
-  const timeoutMs = options.timeoutMs ?? 300_000;
-  const response = await ownerRequest("/v1/mcp-command", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      name,
-      input,
-      timeoutMs,
-      tracked: true,
-      operationId: options.operationId,
-      waitForCompletion: options.waitForCompletion !== false,
-    }),
-  }, options.waitForCompletion === false ? 10_000 : timeoutMs + 5_000);
-  return response.result;
+  // Retain the recovery key even if the owner accepts a command but its reply is lost.
+  const operationId = options.operationId ?? randomUUID();
+  try {
+    await initialBridgeRole;
+    if (bridgeRole === "owner") return await sendTrackedLocalCommand(name, input, { ...options, operationId });
+    await requireTrackedOwner();
+    const timeoutMs = options.timeoutMs ?? 300_000;
+    const response = await ownerRequest("/v1/mcp-command", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, input, timeoutMs, tracked: true, operationId, waitForCompletion: options.waitForCompletion !== false }),
+    }, options.waitForCompletion === false ? 10_000 : timeoutMs + 5_000);
+    return response.result;
+  } catch (error) {
+    error.operationId = operationId;
+    throw error;
+  }
 }
 
 async function operationStatusForMcp(operationId, includeResult) {
@@ -1600,11 +1600,11 @@ const workflowInstructions = [
   "When review feedback matters, call figma_comment_status and figma_list_comments before editing. If access is unavailable, direct the user to Figma API access in the connected plugin; never ask for a token in chat or a tool call. Canvas tools remain token-free.",
   "Use detail=summary for routine reads and overflow audits; request full only when hierarchy or hidden variants are needed.",
   "For source-to-Figma copy sync, use figma_read_copy for compact IDs/copy/bounds, diff outside Figma, then use figma_apply_copy_updates for narrow writes plus audit/export verification.",
-  "5. figma_export_frame_png — inspect each relevant artboard visually from its returned local path.",
+  "5. For layout, imagery or uncertain wrapping, inspect a targeted screenshot or figma_export_frame_png. For routine copy-only work, structured reads and overflow audits are sufficient; do not capture images by default.",
   "6. Analyse copy and layout together; call figma_audit_text_overflow when fit or clipping matters.",
   "Fast path after step 2: figma_prepare_review performs steps 3–5 for one to eight known artboards, writes their PNGs locally, and makes no edits.",
   "7. Only then edit identified nodes with the narrowest mutation tools.",
-  "8. Re-read, re-audit, and re-export affected artboards after editing.",
+  "8. Re-read and re-audit affected artboards after editing. Capture another visual only when the change needs visual verification.",
   "Prefer confirmed user choices, linked-system component instances, bound variables and named Figma styles—in that order—over detached copies, manually reconstructed components or raw visual values.",
   "When multiple systems or assets are equally plausible, call figma_resolve_design_choice. If it returns needsClarification=true, do not edit: ask the user to choose, then offer to save the answer with figma_set_user_preference.",
   "Only create, update, delete or revert a stored preference after an explicit user instruction or confirmation. Never silently learn a preference from one document.",
@@ -2107,7 +2107,7 @@ server.registerTool("figma_start_composition", {
   try {
     return output(await sendTrackedCommand("composeFrame", commandInput, { operationId, waitForCompletion: false, timeoutMs: 300_000 }));
   } catch (error) {
-    return structuredFailure(error?.code ?? "COMPOSITION_START_FAILED", error, { requestedElementCount: input.elements.length });
+    return structuredFailure(error?.code ?? "COMPOSITION_START_FAILED", error, { requestedElementCount: input.elements.length, ...(error?.operationId ? { operationId: error.operationId } : {}) });
   }
 });
 
@@ -2174,7 +2174,7 @@ server.registerTool("figma_apply_design_style", {
 
 server.registerTool("figma_copy_image_fill", {
   title: "Copy or crop a Figma image fill",
-  description: "Copy the first existing image fill from a source node to a target node, optionally changing FILL/FIT/CROP/TILE mode and supplying a Figma 2×3 crop transform. The underlying approved image remains in Figma.",
+  description: "Copy the first existing image fill from a source node to a target node, optionally changing FILL/FIT/CROP/TILE mode and supplying a Figma 2×3 crop transform. An inherited CROP switches to centered FILL when proportions differ, reporting image.adjustment; explicit crop modes/transforms are preserved. The underlying approved image remains in Figma.",
   inputSchema: {
     sourceNodeId: nodeId,
     targetNodeId: nodeId,

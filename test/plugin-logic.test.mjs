@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
-async function loadPluginHelpers() {
+async function loadPluginHelpers({ fetchImpl = fetch } = {}) {
   const pluginPath = new URL("../plugin/code.js", import.meta.url);
   const source = await readFile(pluginPath, "utf8");
   const figma = {
@@ -19,12 +19,12 @@ async function loadPluginHelpers() {
     __html__: "",
     btoa,
     clearInterval,
-    fetch,
+    fetch: fetchImpl,
     figma,
     setInterval,
     setTimeout,
   });
-  vm.runInContext(`${source}\nglobalThis.__pluginTests = { pollQuery, activityForCommand, replaceTextPreservingStyles, visibilityInfo, auditTextOverflow, auditSummary, archiveNodes, createStyledText, composeFrame, canvasLayout, setTextFrame, setTextCase, splitTextBlock, createComponentInstance, applyDesignStyle, copyStyleFromNode, listDesignSystemAssets, execute, figma };`, context);
+  vm.runInContext(`${source}\nglobalThis.__pluginTests = { pollQuery, activityForCommand, replaceTextPreservingStyles, visibilityInfo, auditTextOverflow, auditSummary, archiveNodes, createStyledText, composeFrame, canvasLayout, setTextFrame, setTextCase, splitTextBlock, createComponentInstance, applyDesignStyle, copyStyleFromNode, listDesignSystemAssets, executeWithHeartbeat, execute, figma };`, context);
   return context.__pluginTests;
 }
 
@@ -119,6 +119,27 @@ test("plugin activity distinguishes document writes from reads", async () => {
   assert.equal(read.label, "Read frame content");
   assert.equal(activityForCommand("prepareReviewData").mutating, false);
 });
+
+for (const replaced of [false, true]) {
+  test(`initial heartbeat ${replaced ? "replacement prevents" : "success permits"} a document mutation`, async () => {
+    let heartbeats = 0;
+    const { executeWithHeartbeat, figma } = await loadPluginHelpers({ fetchImpl: async () => {
+      heartbeats++;
+      return { status: replaced ? 409 : 204, ok: !replaced, json: async () => ({ error: "This plugin session was replaced by a newer Figma connection." }) };
+    } });
+    const node = styledText("target", "Keep this copy");
+    configurePage(figma, [node]);
+    const result = executeWithHeartbeat("session", { name: "moveResizeReparent", input: { nodeId: node.id, x: 500 } });
+    if (replaced) {
+      await assert.rejects(result, /replaced/);
+      assert.equal(node.x, 10);
+    } else {
+      await result;
+      assert.equal(node.x, 500);
+    }
+    assert.equal(heartbeats, 1);
+  });
+}
 
 test("packaged review read preserves frame order and audit shape", async () => {
   const { execute, figma } = await loadPluginHelpers();
@@ -716,6 +737,61 @@ test("composition preserves originals when a required image area is empty", asyn
   assert.equal(first.parent, page);
   assert.equal(second.parent, page);
 });
+
+for (const hiddenBy of ["paint-visible", "paint-opacity", "node-opacity", "ancestor-opacity", "root-opacity", "page-visible", "none"]) {
+  test(`required image audit handles ${hiddenBy} before archiving`, async () => {
+    const { composeFrame, figma } = await loadPluginHelpers();
+    const { page, first, second, input } = compositionFixture(figma);
+    first.fills = [{ type: "IMAGE", imageHash: "approved", scaleMode: "FILL",
+      ...(hiddenBy === "paint-visible" ? { visible: false } : {}),
+      ...(hiddenBy === "paint-opacity" ? { opacity: 0 } : {}),
+    }];
+    if (hiddenBy === "root-opacity") input.frame.opacity = 0;
+    if (hiddenBy === "page-visible") page.visible = false;
+    input.elements = [
+      { type: "frame", key: "panel", name: "Panel", width: 90, height: 90, x: 0, y: 0, layout: "none", opacity: hiddenBy === "ancestor-opacity" ? 0 : 1 },
+      { type: "frame", key: "photo", parentKey: "panel", name: "Photo", width: 80, height: 80, x: 0, y: 0, layout: "none", imageSourceNodeId: first.id, imageRequired: true, opacity: hiddenBy === "node-opacity" ? 0 : 1 },
+    ];
+    const result = await composeFrame(input);
+    const visible = hiddenBy === "none";
+    assert.equal(result.verificationComplete, visible);
+    assert.equal(result.imageAudit.warningCount, visible ? 0 : 1);
+    assert.equal(Boolean(result.archived), visible);
+    if (!visible) {
+      assert.equal(first.parent, page);
+      assert.equal(second.parent, page);
+      assert.equal(first.visible, true);
+      assert.deepEqual(Array.from(result.archiveSkipped.nodeIds), [first.id, second.id]);
+    }
+  });
+}
+
+for (const mode of ["inherited-changed", "inherited-proportional", "explicit-crop", "explicit-transform"]) {
+  test(`composition and direct image copy handle ${mode} crop`, async () => {
+    const { composeFrame, execute, figma } = await loadPluginHelpers();
+    const { first, sibling, input, page } = compositionFixture(figma);
+    const crop = [[1, 0, 0.2], [0, 1, 0.1]];
+    first.width = 200; first.height = 100;
+    first.fills = [{ type: "IMAGE", imageHash: "approved", scaleMode: "CROP", imageTransform: crop }];
+    const width = mode === "inherited-proportional" ? 100 : 80;
+    const height = mode === "inherited-proportional" ? 50 : 80;
+    sibling.width = width; sibling.height = height;
+    const scaleMode = mode === "explicit-crop" ? "CROP" : undefined;
+    const imageTransform = mode === "explicit-transform" ? [[0.8, 0, 0], [0, 0.8, 0]] : undefined;
+    const copied = await execute("copyImageFill", { sourceNodeId: first.id, targetNodeId: sibling.id, scaleMode, imageTransform });
+    const adjusted = mode === "inherited-changed";
+    assert.equal(copied.image.scaleMode, adjusted ? "FILL" : "CROP");
+    assert.equal(Boolean(copied.image.adjustment), adjusted);
+    assert.equal(JSON.stringify(sibling.fills[0].imageTransform), JSON.stringify(adjusted ? undefined : imageTransform ?? crop));
+    input.elements = [{ type: "frame", key: "photo", name: "Photo", width, height, x: 0, y: 0, layout: "none", imageSourceNodeId: first.id, imageScaleMode: scaleMode, imageTransform }];
+    const result = await composeFrame(input);
+    const root = page.children.find((node) => node.id === result.frame.id);
+    assert.equal(root.children[0].fills[0].scaleMode, adjusted ? "FILL" : "CROP");
+    assert.equal(JSON.stringify(root.children[0].fills[0].imageTransform), JSON.stringify(adjusted ? undefined : imageTransform ?? crop));
+    assert.equal(result.imageFillAdjustments.length, adjusted ? 1 : 0);
+    assert.equal(result.verificationComplete, true);
+  });
+}
 
 test("a final progress connection failure preserves the committed layout and archive", async () => {
   const { composeFrame, figma } = await loadPluginHelpers();

@@ -28,9 +28,13 @@ Delete only a clearly stray element identified by the user. Preserve all other n
 1. List artboards, read the target in `summary` mode, and export its current PNG.
 2. Call `figma_list_design_system_assets` and `figma_list_page_tokens`. Prefer verified linked components, named styles, and variables; use `figma_copy_style_from_node` against an on-brand source node when needed. Do not approximate available assets, fonts, or colours.
 3. Call `figma_compose_frame` with one named replacement frame and ordered frame/rectangle/text elements. Use styled spans for mixed emphasis and typographic case inside a single text layer; keep the stored copy in natural case. A frame or rectangle can set `imageSourceNodeId` to reuse an existing image fill and `imageRequired: true` to make an empty image area fail completion verification.
-4. For a potentially slow board, call `figma_start_composition`, then poll `figma_operation_status`. Reuse its operation ID after interruption; never start a second composition while the first is queued or running.
+4. For a potentially slow board, call `figma_start_composition`, then poll `figma_operation_status`. Reuse its operation ID after interruption; errors also include the recovery ID. Never start a second composition while the first is queued, running or unknown. If the bridge restarted and lost its history, inspect the document before starting again.
 5. Prefer passing explicit `archiveNodeIds` to the composer. Previous sibling content is grouped and hidden only when text/export/image verification is complete; otherwise it is preserved and the result explains why archival was skipped.
 6. Inspect the returned compact overflow audit, image audit, and local PNG. Re-read in `full` mode only when hierarchy or hidden variants require diagnosis.
+
+Required images must have a visible image paint with positive opacity on an effectively visible element. Hidden or transparent paints, elements and ancestors fail verification and leave previous content in place. This check does not prove that a visible image is unobscured or appropriately composed; inspect the visual preview when that matters.
+
+Compositions and `figma_copy_image_fill` switch an inherited CROP to centered FILL when source and target proportions differ. They report the adjustment in `imageFillAdjustments` or `image.adjustment`. A supplied crop mode or transform is preserved; review that explicit crop at its final dimensions. `figma_move_resize_reparent` likewise reports crop resets in `imageResizeAdjustments`.
 
 ### Colour-token workflow
 
