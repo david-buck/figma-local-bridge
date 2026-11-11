@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.3 — 2026-11-11
+
+- The shared workflow skill can build in small batches with native Figma tools when composition tools aren’t exposed. It records node IDs, verifies placement and layout, and checks uncertain writes before retrying.
+
 ## 0.14.2 — 2026-10-29
 
 - Required image areas now check paint visibility and opacity, plus element and ancestor visibility. Invisible images no longer pass verification or allow previous content to be archived. Reload the updated plugin: compositions require the new image-audit capability.

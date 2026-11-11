@@ -97,23 +97,34 @@ Recovery IDs are also included in composition error responses. If status reports
 
 For an untracked mutation batch, do not retry immediately. Reconnect the plugin if needed, then re-read the affected visible text and determine which updates landed. Apply only the remaining changes with fresh `expectedText` guards. Do not create an alternate frame, hide the old one or issue a second blind batch to recover.
 
+## Native creation fallback
+
+If this chat has no usable composition tool but exposes the needed local native creation tools, continue with small, serial batches. This is a fallback for missing tools, not for a timed-out or failed composition whose outcome is uncertain.
+
+1. Follow the inspect-first sequence. Collision-check the planned placement, then create the intended section or root frame. Use the returned parent ID for each child.
+2. Build one logical frame or group of elements at a time with `figma_create_frame`, `figma_create_text`, and other exposed native creation tools. Record each returned ID against the planned element, and check its parent, type and bounds before dependent writes. Leave existing content intact.
+3. If a response is blank, a call times out, or placement differs from the plan, pause dependent writes. Inspect the target parent and its children to establish what landed. Reuse verified nodes and resume only work confirmed missing. If the outcome remains uncertain, stop that batch and report its verified IDs and the blocker.
+4. Re-read the completed frames, audit text overflow, check sibling collisions, and inspect a screenshot or export for layout. Preserve any predecessor until the replacement passes those checks, including visual confirmation of required images. Archive only explicitly identified siblings within the authorized scope.
+
+If the needed creation or verification tools or a verified connection are missing, report the exact blocker. Do not bypass the local MCP with raw bridge calls or use SVG as a layout substitute.
+
 ## Re-layout a page recipe
 
 Use this deterministic flow when replacing an existing brochure page or artboard layout:
 
 1. Confirm the bridge/page, list artboards, read the exact target with `detail: summary`, and export its current PNG before changing anything.
 2. Use `figma_list_design_system_assets` and `figma_list_page_tokens` to discover verified components, variables, styles, colours, and fonts. Prefer an appropriate component instance or named style; use `figma_copy_style_from_node` when a known source node is the clearest brand reference. Never approximate a value already present in the file.
-3. Define one clearly named replacement frame. Use `figma_start_composition` for a potentially slow board, then poll `figma_operation_status`; use `figma_compose_frame` directly only when a blocking call is appropriate. Keep keys unique and declare parent elements before their children.
-4. Build ordered native frame/rectangle/text elements and use styled spans for mixed emphasis. For an approved image already in Figma, set `imageSourceNodeId` on its composed frame or rectangle instead of duplicating and reparenting nodes. Set `imageRequired: true` wherever an image is necessary to call the board complete.
-5. Prefer supplying explicit previous sibling IDs in `archiveNodeIds`. The composer archives them only after text/export/image verification succeeds. If verification is incomplete, inspect `imageAudit`, preserve the previous layout, and fix the replacement before retrying or archiving separately.
-6. Inspect the compact audits and local PNG returned by the composer. Use a full read only when the summary lacks necessary hierarchy.
-7. Re-read the replacement in summary mode and confirm the archive name/replacement relationship. Do not delete the archived group unless the user later identifies it for permanent removal.
+3. Define one clearly named replacement frame. Use `figma_start_composition` for a potentially slow board, then poll `figma_operation_status`; use `figma_compose_frame` directly only when a blocking call is appropriate. Keep keys unique and declare parent elements before their children. If neither route is available, use the [native creation fallback](#native-creation-fallback).
+4. Build ordered native frame/rectangle/text elements and use styled spans for mixed emphasis. With a composer, reuse an approved image via `imageSourceNodeId` and mark necessary images with `imageRequired: true`. In the fallback, use `figma_copy_image_fill` for an approved existing fill when available and verify required images visually.
+5. With a composer, prefer supplying explicit previous sibling IDs in `archiveNodeIds`. The composer archives them only after text/export/image verification succeeds. If verification is incomplete, inspect `imageAudit`, preserve the previous layout, and fix the replacement before retrying or archiving separately. With the fallback, verify the replacement before any authorized archival.
+6. Inspect the compact audits and local PNG returned by the composer, or run the equivalent checks with the fallback. Use a full read only when the summary lacks necessary hierarchy.
+7. Re-read the replacement in summary mode and, if archived, confirm the archive name/replacement relationship. Do not delete the archived group unless the user later identifies it for permanent removal.
 
 ## Reference-board recipe
 
 1. Call `figma_inspect_canvas_layout` without a target to read native sections and the occupied top-level canvas envelope. Figma pages are unbounded; do not mistake that envelope for a page boundary.
 2. Collision-check the proposed section rectangle. Create it with `figma_create_section` only when the result is clear, or when the user explicitly accepts an intentional overlap.
-3. Compose with the new section ID as `frame.parentId`; use `figma_start_composition` plus status polling when the board may be slow. Build panels from native frames/components and labels from editable natural-case Figma text with `textCase` styling.
+3. Compose with the new section ID as `frame.parentId`; use `figma_start_composition` plus status polling when the board may be slow. If no composition route is available, use the [native creation fallback](#native-creation-fallback) under the verified section. Build panels from native frames/components and labels from editable natural-case Figma text with `textCase` styling.
 4. Treat a blank response, `COMPOSITION_EMPTY_OR_INCOMPLETE`, or any other composition failure as a hard stop. Inspect and retry the native path; never switch to an SVG layout workaround.
 5. Call `figma_inspect_canvas_layout` with the created node ID to verify sibling collisions. Use a targeted screenshot when adjacency or visual overlap still requires judgement.
 
@@ -133,7 +144,7 @@ Use this deterministic flow when replacing an existing brochure page or artboard
 - For frame or layer renaming, use a dedicated rename tool when available. Otherwise, when native Figma UI control is available, select verified IDs with `figma_set_selection` and use the native rename UI (`Cmd+R` on macOS). Inspect the full multi-layer rename preview and verify every ID-to-name mapping; rename individually when the preview is ambiguous. Re-read `figma_list_artboards` after each batch. If neither path is available, report the missing capability.
 - For copy-only work, overwrite the existing visible text layers. Do not create duplicate layouts, hide existing layers, or reduce old nodes to zero opacity. Use replacement/archival only for an explicitly requested layout change, and state the result clearly.
 - Prefer `figma_archive_nodes` or `figma_supersede_layout` over opacity-zero superseded layers. Archive only explicit siblings and always record the replacement when one exists.
-- Use `figma_start_composition` plus `figma_operation_status` for a potentially slow board. Use `figma_compose_frame` for a bounded composition that is expected to finish within the blocking call. Treat text, export, and required-image audits as completion evidence.
+- Prefer `figma_start_composition` plus `figma_operation_status` for a potentially slow board. Use `figma_compose_frame` for a bounded composition that is expected to finish within the blocking call, or the [native creation fallback](#native-creation-fallback) when neither composition route is available. Treat text, export, and required-image checks as completion evidence.
 - Reuse an existing approved Figma image with a composed element's `imageSourceNodeId`. Mark visually necessary image areas with `imageRequired: true`; never call a board finished or archive its predecessor while `imageAudit.warningCount` is non-zero.
 - Before placing a new section or top-level frame, inspect canvas bounds and collision-check the proposed rectangle. After placement, collision-check the actual node and visually inspect any uncertain adjacency; coordinate assumptions alone are not verification.
 - Use `figma_place_local_image` only for an absolute local image path the user explicitly placed in scope or an HTTPS image URL the user explicitly approved. URL fetches are limited to public IP destinations, revalidated across at most five redirects, capped at 25 MB, and checked by image signature. Prefer `figma_copy_image_fill` when an approved image already exists in Figma.
