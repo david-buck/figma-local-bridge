@@ -31241,7 +31241,7 @@ var replacedSessionRetentionMs = 5 * 6e4;
 var proxyHealthIntervalMs = 2e3;
 var operationRetentionMs = 60 * 6e4;
 var operationHardTimeoutMs = 30 * 6e4;
-var bridgeVersion = "0.14.3";
+var bridgeVersion = "1.0.0";
 var trackedCompositionCapability = "tracked-composition-v1";
 var compositionImageCapability = "composition-image-audit-v2";
 var exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join2(homedir(), "Pictures", "Figma MCP Exports");
@@ -31357,11 +31357,14 @@ function rejectSession(session, message, status = 409, rememberReplacement = fal
     json2(session.poll.response, status, { error: message });
     session.poll = null;
   }
-  for (const pending of session.pending.values()) {
+  for (const [id, pending] of session.pending) {
     clearTimeout(pending.timeout);
     if (pending.operation) {
       const dispatched = pending.operation.startedAt !== null;
       settleOperation(pending.operation, dispatched ? "unknown" : "failed", new Error(dispatched ? `${message} The operation was dispatched, so its outcome is unknown. Inspect the affected Figma document before retrying.` : `${message} The operation was not dispatched; no changes were made by this command.`));
+    } else if (pending.batchPageId) {
+      const queued = session.queue.some((command) => command.id === id);
+      pending.reject(new Error(queued ? `${message} The batch was not dispatched.` : `${message} The dispatched batch outcome is unknown. Inspect page ${pending.batchPageId} before retrying.`));
     } else pending.reject(new Error(message));
   }
   session.pending.clear();
@@ -31377,10 +31380,11 @@ function bridgeStatusSnapshot() {
   return {
     connected: active.length === 1,
     activePluginCount: active.length,
-    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability] },
+    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability, "design-system-v1", "ordered-batch-v1"] },
     ...session ? {
       plugin: {
         ...session.info,
+        batchContextId: session.batchContextId,
         connectedAt: new Date(session.connectedAt).toISOString(),
         lastSeenAt: new Date(session.lastSeenAt).toISOString(),
         pendingCommandCount: session.pending.size,
@@ -31609,6 +31613,7 @@ function addSession(body) {
   const session = {
     sessionId: body.sessionId,
     clientId: body.clientId,
+    batchContextId: randomUUID(),
     connectedAt: now,
     lastSeenAt: now,
     info: cleanSessionInfo(body.info),
@@ -31687,6 +31692,7 @@ var bridge = http.createServer(async (request, response) => {
       const timeoutMs = body.timeoutMs === void 0 ? 3e4 : body.timeoutMs;
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1e3 || timeoutMs > 6e5) return json2(response, 400, { error: "timeoutMs must be between 1000 and 600000." });
       if (body.tracked) {
+        if (body.name === "runBatch") return json2(response, 400, { error: "Ordered batches are synchronous commands." });
         const result = await sendTrackedLocalCommand(body.name, body.input, {
           operationId: body.operationId,
           waitForCompletion: body.waitForCompletion !== false,
@@ -31804,6 +31810,24 @@ var bridge = http.createServer(async (request, response) => {
     });
   }
 });
+function needsDesignSystemTools(name, input = {}) {
+  const added = ["createVariables", "bindVariables", "unbindVariables", "createTextStyles", "createEffectStyles", "createPaintStyles", "applyStyles", "createComponents", "combineAsVariants", "componentProperties", "setInstanceProperties", "getComponentKeys", "createPage", "setLayout", "setDescription", "importSvgFiles", "renameNodes"];
+  if (added.includes(name)) return true;
+  if (name === "createComponentInstance" || name === "listDesignSystemAssets") return true;
+  if (name === "queryPageNodes") return Boolean(input.selector);
+  if (name === "duplicateNode") return [input.x, input.y, input.parentId].some((value) => value !== void 0);
+  const layout = (item = {}) => ["paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "primaryAxisSizing", "counterAxisSizing", "primaryAxisAlign", "counterAxisAlign", "noFill"].some((key) => item[key] !== void 0) || item.fillOpacity === 0 || item.fillTokenId && item.fillOpacity !== void 0 || item.strokeTokenId && item.strokeOpacity !== void 0;
+  if (name === "composeFrame") return !!(layout(input.frame) || input.elements?.some((item) => layout(item) || item.type === "text" && item.fillTokenId));
+  return ["createFrame", "createRectangle", "createEllipse", "styleNode"].includes(name) && layout(input);
+}
+function checkDesignPlugin(name, input, info) {
+  if (name === "runBatch" && !info?.capabilities?.includes("ordered-batch-v1")) {
+    throw new Error("Reopen Local MCP Bridge in Figma to load ordered batches; no command was sent.");
+  }
+  if (needsDesignSystemTools(name, input) && !info?.capabilities?.includes("design-system-v1")) {
+    throw new Error("The connected Figma plugin does not support the updated design-system tools. Reopen Local MCP Bridge in Figma; no command was sent.");
+  }
+}
 function sendLocalCommand(name, input, timeoutMs = 3e4) {
   const liveSessions = activeSessions();
   if (liveSessions.length === 0) {
@@ -31813,6 +31837,15 @@ function sendLocalCommand(name, input, timeoutMs = 3e4) {
     throw new Error("More than one Figma plugin is connected. Keep only the target file's bridge plugin connected.");
   }
   const session = liveSessions[0];
+  checkDesignPlugin(name, input, session.info);
+  if (name === "runBatch") {
+    input = batchInputSchema.parse(input);
+    if (input.contextId !== session.batchContextId || input.pageId !== session.info?.pageId) {
+      throw new Error("The target Figma connection or page changed. Confirm bridge status and inspect the page before running a batch; no command was sent.");
+    }
+    const { contextId: _, ...canvasInput } = input;
+    input = canvasInput;
+  }
   const id = randomUUID();
   const command = { id, name, input };
   const result = new Promise((resolve, reject) => {
@@ -31823,7 +31856,7 @@ function sendLocalCommand(name, input, timeoutMs = 3e4) {
       const outcome = queuedIndex !== -1 ? "The command was not dispatched and has been removed from the queue. Confirm the bridge plugin is still open and connected." : "The command was dispatched, so its outcome is unknown. Re-read the affected Figma state before retrying.";
       reject(new Error(`Figma did not respond within ${Math.round(timeoutMs / 1e3)} seconds. ${outcome}`));
     }, timeoutMs);
-    session.pending.set(id, { resolve, reject, timeout });
+    session.pending.set(id, { resolve, reject, timeout, ...name === "runBatch" ? { batchPageId: input.pageId } : {} });
   });
   session.queue.push(command);
   completePoll(session);
@@ -31841,6 +31874,7 @@ function connectedSession() {
 }
 async function sendTrackedLocalCommand(name, input, options = {}) {
   const session = connectedSession();
+  checkDesignPlugin(name, input, session.info);
   if (!session.info?.capabilities?.includes(compositionImageCapability)) {
     const error51 = new Error("The connected Figma plugin does not support tracked composition image verification. Reload the updated Local MCP Bridge development plugin in Figma before composing.");
     error51.code = "PLUGIN_UPDATE_REQUIRED";
@@ -31867,6 +31901,7 @@ async function ownerRequest(pathname, options = {}, timeoutMs = 5e3) {
     }
     if (!response.ok) {
       const error51 = new Error(typeof data.error === "string" ? data.error : `Bridge owner returned HTTP ${response.status} for ${pathname}.`);
+      error51.ownerRejected = true;
       if (data.code) error51.code = data.code;
       if (data.operationId) error51.operationId = data.operationId;
       throw error51;
@@ -31900,12 +31935,20 @@ async function bridgeStatusForMcp() {
 async function sendCommand(name, input, timeoutMs = 3e4) {
   await initialBridgeRole;
   if (bridgeRole === "owner") return sendLocalCommand(name, input, timeoutMs);
-  const response = await ownerRequest("/v1/mcp-command", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name, input, timeoutMs })
-  }, timeoutMs + 5e3);
-  return response.result;
+  await requireDesignOwner(name, input);
+  try {
+    const response = await ownerRequest("/v1/mcp-command", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, input, timeoutMs })
+    }, timeoutMs + 5e3);
+    return response.result;
+  } catch (error51) {
+    if (name === "runBatch" && !error51.ownerRejected) {
+      throw new Error(`${error51.message} Batch outcome is unknown. Inspect page ${input.pageId} before retrying.`);
+    }
+    throw error51;
+  }
 }
 async function sendTrackedCommand(name, input, options = {}) {
   const operationId = options.operationId ?? randomUUID();
@@ -31913,6 +31956,7 @@ async function sendTrackedCommand(name, input, options = {}) {
     await initialBridgeRole;
     if (bridgeRole === "owner") return await sendTrackedLocalCommand(name, input, { ...options, operationId });
     await requireTrackedOwner();
+    await requireDesignOwner(name, input);
     const timeoutMs = options.timeoutMs ?? 3e5;
     const response = await ownerRequest("/v1/mcp-command", {
       method: "POST",
@@ -31935,6 +31979,12 @@ async function operationStatusForMcp(operationId, includeResult) {
     body: JSON.stringify({ operationId, includeResult })
   });
   return response.operation;
+}
+async function requireDesignOwner(name, input) {
+  if (name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
+  const status = await ownerRequest("/v1/status");
+  const capability = name === "runBatch" ? "ordered-batch-v1" : "design-system-v1";
+  if (!status.bridge?.capabilities?.includes(capability)) throw new Error("Restart the MCP bridge owner using the updated build; no command was sent.");
 }
 async function requireTrackedOwner() {
   const status = await ownerRequest("/v1/status");
@@ -32129,6 +32179,50 @@ async function localizeBatchExports(data) {
     verificationComplete: data.verificationComplete !== false && data.audits?.every((item) => !item.error) !== false && (data.imageAudit?.warningCount ?? 0) === 0 && exports.every((item) => !item.error)
   };
 }
+var maxSvgFileBytes = 2 * 1024 * 1024;
+var maxSvgBatchBytes = 24 * 1024 * 1024;
+function assertSafeSvg(markup, label = "SVG") {
+  const text = markup.trim();
+  if (!/^(<\?xml[^>]*\?>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE\s+svg[^>[]*>\s*)?(<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(text)) throw new Error(`${label} must contain an <svg> document.`);
+  const rules = [
+    [/<\s*script\b/i, "a <script> element"],
+    [/<\s*(iframe|foreignObject|embed|object)\b/i, "an iframe, foreignObject, embed or object element"],
+    [/<\s*image\b/i, "an <image> element"],
+    [/\son[a-z]+\s*=/i, "an on* event attribute"],
+    [/javascript\s*:/i, "a javascript: URL"],
+    [/<!ENTITY/i, "an entity declaration"],
+    [/@import\b/i, "a CSS @import"]
+  ];
+  for (const [pattern, description] of rules) if (pattern.test(text)) throw new Error(`${label} contains ${description}, which is not allowed.`);
+  for (const match of text.matchAll(/(?:xlink:)?href\s*=\s*(["'])(.*?)\1/gis)) {
+    if (!match[2].trim().startsWith("#")) throw new Error(`${label} has an href to "${match[2].trim().slice(0, 60)}"; only internal #fragment references are allowed.`);
+  }
+  for (const match of text.matchAll(/url\(\s*(["']?)([^)"']*)\1\s*\)/gi)) {
+    if (!match[2].trim().startsWith("#")) throw new Error(`${label} has a url() pointing at "${match[2].trim().slice(0, 60)}"; only internal #fragment references are allowed.`);
+  }
+  return text;
+}
+async function readSvgFile(path) {
+  if (typeof path !== "string" || !isAbsolute(path)) throw new Error(`SVG path must be absolute: ${path}`);
+  if (!/\.svg$/i.test(path)) throw new Error(`SVG path must end in .svg: ${path}`);
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error(`SVG path is not a file: ${path}`);
+  if (info.size > maxSvgFileBytes) throw new Error(`${path} is ${info.size} bytes; SVG files may be at most 2 MB.`);
+  const bytes = await readFile2(path);
+  if (bytes.length === 0) throw new Error(`${path} is empty.`);
+  if (bytes.length > maxSvgFileBytes) throw new Error(`${path} is ${bytes.length} bytes; SVG files may be at most 2 MB.`);
+  let markup;
+  try {
+    markup = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`${path} is not valid UTF-8.`);
+  }
+  assertSafeSvg(markup, path);
+  return { svg: markup, bytes: bytes.length };
+}
+function svgFileStem(path) {
+  return path.split(/[\\/]/).pop().replace(/\.svg$/i, "");
+}
 function failure(error51) {
   return { content: [{ type: "text", text: error51 instanceof Error ? error51.message : String(error51) }], isError: true };
 }
@@ -32156,7 +32250,7 @@ function requireCompositionResult(data, requestedElementCount, requiredImageCoun
 }
 var nodeId = external_exports.string().trim().min(1).max(200);
 var tokenId = external_exports.string().trim().min(1).max(300);
-var hexColor = external_exports.string().regex(/^#[0-9a-fA-F]{6}$/, "Use a six-digit hex colour such as #161238.");
+var hexColor = external_exports.string().regex(/^#[0-9a-fA-F]{6}$/, "Use a six-digit hex colour such as #334455.");
 var opacity = external_exports.number().finite().min(0).max(1);
 var collisionPolicy = external_exports.enum(["reject", "report", "ignore"]);
 var position = {
@@ -32166,7 +32260,8 @@ var position = {
 var visualStyle = {
   fillColor: hexColor.optional().describe("Solid fill colour in #RRGGBB."),
   fillTokenId: tokenId.optional().describe("Optional local Figma colour-variable ID to bind to the solid fill. Prefer this after creating named colour tokens."),
-  fillOpacity: opacity.optional().describe("Fill opacity from 0 to 1."),
+  fillOpacity: opacity.optional().describe("Fill opacity from 0 to 1, applied to a fill colour or token. A fillOpacity of 0 with no fillColor or fillTokenId removes the fill."),
+  noFill: external_exports.boolean().optional().describe("Remove all fills, for an unfilled shape or frame. Cannot be combined with fillColor or fillTokenId."),
   strokeColor: hexColor.optional().describe("Solid stroke colour in #RRGGBB."),
   strokeTokenId: tokenId.optional().describe("Optional local Figma colour-variable ID to bind to the solid stroke. Prefer this after creating named colour tokens."),
   strokeOpacity: opacity.optional().describe("Stroke opacity from 0 to 1."),
@@ -32174,6 +32269,20 @@ var visualStyle = {
   opacity: opacity.optional().describe("Whole-node opacity from 0 to 1."),
   cornerRadius: external_exports.number().finite().min(0).max(1e4).optional(),
   clipsContent: external_exports.boolean().optional()
+};
+var layoutSizing = external_exports.enum(["FIXED", "HUG", "FILL"]);
+var primaryAxisAlign = external_exports.enum(["MIN", "CENTER", "MAX", "SPACE_BETWEEN"]);
+var counterAxisAlign = external_exports.enum(["MIN", "CENTER", "MAX", "BASELINE"]);
+var sidePaddingValue = external_exports.number().finite().min(0).max(1e3);
+var frameLayoutExtras = {
+  paddingTop: sidePaddingValue.optional().describe("Per-side padding; overrides padding for this side. Needs horizontal or vertical layout."),
+  paddingRight: sidePaddingValue.optional(),
+  paddingBottom: sidePaddingValue.optional(),
+  paddingLeft: sidePaddingValue.optional(),
+  primaryAxisSizing: layoutSizing.optional().describe("Auto-layout size along the layout direction: FIXED, HUG, or FILL (FILL needs an auto-layout parent)."),
+  counterAxisSizing: layoutSizing.optional().describe("Auto-layout size across the layout direction: FIXED, HUG, or FILL (FILL needs an auto-layout parent)."),
+  primaryAxisAlign: primaryAxisAlign.optional().describe("Align children along the layout direction."),
+  counterAxisAlign: counterAxisAlign.optional().describe("Align children across the layout direction. BASELINE needs a horizontal layout.")
 };
 var readDetail = external_exports.enum(["summary", "full"]).default("summary");
 var textCase = external_exports.enum(["original", "upper", "lower", "title", "small-caps"]);
@@ -32211,6 +32320,7 @@ var composeFrameElement = external_exports.discriminatedUnion("type", [
     layout: external_exports.enum(["none", "horizontal", "vertical"]).default("none"),
     itemSpacing: external_exports.number().finite().min(0).max(1e3).default(0),
     padding: external_exports.number().finite().min(0).max(1e3).default(0),
+    ...frameLayoutExtras,
     ...visualStyle,
     ...composeImageFields
   }),
@@ -32241,6 +32351,7 @@ var composeFrameElement = external_exports.discriminatedUnion("type", [
     lineHeight: external_exports.number().finite().min(1).max(2e3).optional(),
     letterSpacing: external_exports.number().finite().min(-1e3).max(1e3).optional(),
     fillColor: hexColor.optional(),
+    fillTokenId: tokenId.optional().describe("Optional local Figma colour-variable ID to bind to the text fill."),
     fillOpacity: opacity.optional(),
     opacity: opacity.optional(),
     spans: external_exports.array(styledSpan).max(100).default([])
@@ -32970,10 +33081,10 @@ server.registerTool("figma_navigate_to_page", {
 });
 server.registerTool("figma_query_page_nodes", {
   title: "Query Figma page nodes",
-  description: "List nodes on the active Figma page with stable IDs, bounds, parent hierarchy, and concise visual/text style metadata. Use selector for a Figma node-query selector; otherwise use query and/or nodeTypes for simple filtering. Set includeHierarchy to retrieve the page's top-level tree instead.",
+  description: "List nodes on the active Figma page with stable IDs, bounds, parent hierarchy, and concise visual/text style metadata. Use selector for a simple selector (TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], combined with a space for descendants or > for children, for example FRAME > TEXT[name*=Title]); query and nodeTypes further filter the result, and also work alone. Set includeHierarchy to retrieve the page's top-level tree instead.",
   inputSchema: {
-    selector: external_exports.string().trim().min(1).max(500).optional().describe("Optional Figma node-query selector, such as FRAME > TEXT[name*=Title]."),
-    query: external_exports.string().trim().min(1).max(200).optional().describe("Optional case-insensitive name substring filter when selector is omitted."),
+    selector: external_exports.string().trim().min(1).max(500).optional().describe("Optional simple selector, such as FRAME > TEXT[name*=Title]. Supports TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], space and > combinators."),
+    query: external_exports.string().trim().min(1).max(200).optional().describe("Optional case-insensitive name substring filter, applied after the selector when both are given."),
     nodeTypes: external_exports.array(external_exports.string().trim().min(1).max(60)).max(50).optional().describe("Optional node type filter, for example FRAME, TEXT, or RECTANGLE."),
     limit: external_exports.number().int().min(1).max(1e3).default(250),
     includeHierarchy: external_exports.boolean().default(false).describe("Return the top-level page tree rather than a flat filtered result."),
@@ -33184,6 +33295,24 @@ server.registerTool("figma_move_resize_reparent", {
     return failure(error51);
   }
 });
+var renameNodesSchema = external_exports.object({
+  renames: external_exports.array(external_exports.strictObject({
+    nodeId,
+    name: external_exports.string().trim().min(1).max(500).describe("The new layer name, stored exactly as supplied apart from surrounding whitespace."),
+    expectedName: external_exports.string().max(500).optional().describe("Recommended guard: the current name from the latest read.")
+  })).min(1).max(100)
+});
+server.registerTool("figma_rename_nodes", {
+  title: "Rename Figma nodes",
+  description: "Rename one or more existing current-page frames or layers in one batch. Supply expectedName from the latest artboard or node listing; if any target is missing, duplicated, blank, or no longer has its expected name, nothing is renamed. Returns previous and new names. Names only; content, geometry and styling are untouched.",
+  inputSchema: renameNodesSchema
+}, async (input) => {
+  try {
+    return output(await sendCommand("renameNodes", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
 server.registerTool("figma_read_text", {
   title: "Read Figma text",
   description: "Read the complete characters and styled text segments from an existing text node on the current Figma page.",
@@ -33301,6 +33430,7 @@ var compositionInputSchema = {
     layout: external_exports.enum(["none", "horizontal", "vertical"]).default("none"),
     itemSpacing: external_exports.number().finite().min(0).max(1e3).default(0),
     padding: external_exports.number().finite().min(0).max(1e3).default(0),
+    ...frameLayoutExtras,
     ...visualStyle
   }),
   elements: external_exports.array(composeFrameElement).min(1).max(100),
@@ -33384,17 +33514,19 @@ server.registerTool("figma_list_design_system_assets", {
     return failure(error51);
   }
 });
+var createInstanceSchema = external_exports.object({
+  componentId: nodeId.optional(),
+  componentKey: external_exports.string().trim().min(1).max(300).optional(),
+  variantProperties: external_exports.record(external_exports.string(), external_exports.string()).optional().describe(`Pick a variant by its property values, such as {size: "md", state: "default"}. With a component set ID, unspecified properties use the set's default variant. With a variant's ID, they keep that variant's values.`),
+  componentProperties: external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.boolean()])).optional(),
+  parentId: nodeId.optional(),
+  name: external_exports.string().trim().min(1).max(200).optional(),
+  ...position
+}).refine((input) => Number(Boolean(input.componentId)) + Number(Boolean(input.componentKey)) === 1, "Provide exactly one of componentId or componentKey.");
 server.registerTool("figma_create_component_instance", {
   title: "Create a Figma component instance",
-  description: "Create an instance from a verified local component ID or an enabled/importable library component key. Prefer this over manually reconstructing a component. Resolve design-system ties before calling.",
-  inputSchema: external_exports.object({
-    componentId: nodeId.optional(),
-    componentKey: external_exports.string().trim().min(1).max(300).optional(),
-    componentProperties: external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.boolean()])).optional(),
-    parentId: nodeId.optional(),
-    name: external_exports.string().trim().min(1).max(200).optional(),
-    ...position
-  }).refine((input) => Number(Boolean(input.componentId)) + Number(Boolean(input.componentKey)) === 1, "Provide exactly one of componentId or componentKey.")
+  description: "Create an instance from a verified local component ID (a standalone component, one variant, or a component set plus optional variantProperties) or an enabled/importable library component key. Prefer this over manually reconstructing a component. Returns instanceId, the matched variant's properties, and the instance's own exposed property keys (componentProperties) for figma_set_instance_properties. Resolve design-system ties before calling.",
+  inputSchema: createInstanceSchema
 }, async (input) => {
   try {
     return output(await sendCommand("createComponentInstance", input));
@@ -33459,12 +33591,15 @@ server.registerTool("figma_place_local_image", {
 });
 server.registerTool("figma_duplicate_node", {
   title: "Duplicate a Figma node",
-  description: "Duplicate an existing node or frame in its current parent, offsetting the copy to make it visible. The returned node ID identifies the duplicate.",
+  description: "Duplicate an existing node or frame. By default the copy stays in its current parent, offset by offsetX/offsetY. Give parentId to place the copy in another frame, group, component or section, and x/y to position it there (coordinates relative to that parent; the offset is then not applied). The returned node ID identifies the duplicate.",
   inputSchema: {
     nodeId,
     name: external_exports.string().trim().min(1).max(200).optional(),
     offsetX: external_exports.number().finite().min(-1e5).max(1e5).default(16),
-    offsetY: external_exports.number().finite().min(-1e5).max(1e5).default(16)
+    offsetY: external_exports.number().finite().min(-1e5).max(1e5).default(16),
+    parentId: nodeId.optional().describe("Optional current-page parent for the copy."),
+    x: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute x in the resulting parent."),
+    y: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute y in the resulting parent.")
   }
 }, async (input) => {
   try {
@@ -33484,20 +33619,22 @@ server.registerTool("figma_delete_node", {
     return failure(error51);
   }
 });
+var createFrameSchema = external_exports.object({
+  name: external_exports.string().trim().min(1).max(200),
+  width: external_exports.number().finite().min(1).max(1e4).default(320),
+  height: external_exports.number().finite().min(1).max(1e4).default(180),
+  ...position,
+  parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
+  layout: external_exports.enum(["none", "horizontal", "vertical"]).default("none"),
+  itemSpacing: external_exports.number().finite().min(0).max(1e3).default(0),
+  padding: external_exports.number().finite().min(0).max(1e3).default(0),
+  ...frameLayoutExtras,
+  ...visualStyle
+});
 server.registerTool("figma_create_frame", {
   title: "Create Figma frame",
-  description: "Create a styled frame on the current Figma page. Supports exact size, solid fill/stroke or bound colour tokens, opacity, corner radius, clipping, and optional parenting. When a prompt names colours, create those named tokens first and bind them here. Use vertical or horizontal auto-layout only when explicitly requested.",
-  inputSchema: {
-    name: external_exports.string().trim().min(1).max(200),
-    width: external_exports.number().finite().min(1).max(1e4).default(320),
-    height: external_exports.number().finite().min(1).max(1e4).default(180),
-    ...position,
-    parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
-    layout: external_exports.enum(["none", "horizontal", "vertical"]).default("none"),
-    itemSpacing: external_exports.number().finite().min(0).max(1e3).default(0),
-    padding: external_exports.number().finite().min(0).max(1e3).default(0),
-    ...visualStyle
-  }
+  description: "Create a styled frame on the current Figma page. Supports exact size, solid fill/stroke or bound colour tokens, opacity, corner radius, clipping, and optional parenting. When a prompt names colours, create those named tokens first and bind them here. Use vertical or horizontal auto-layout only when explicitly requested; it also accepts per-side padding, axis sizing (FIXED/HUG/FILL) and axis alignment.",
+  inputSchema: createFrameSchema
 }, async (input) => {
   try {
     return output(await sendCommand("createFrame", input));
@@ -33586,19 +33723,58 @@ server.registerTool("figma_create_ellipse", {
 });
 server.registerTool("figma_import_svg", {
   title: "Import SVG into Figma",
-  description: "Place an approved logo, icon, or isolated SVG vector asset on the current page. Never use this for UI layouts, panels, reference boards, or editable labels; use native sections, frames, components, and natural-case Figma text instead. Rejects scripts and event handlers.",
-  inputSchema: {
+  description: "Place an approved logo, icon, or isolated SVG vector asset on the current page, from inline markup (svg) or from an absolute .svg file path on disk (path, max 2 MB, read by the server so the SVG text never passes through the model). Provide exactly one of svg or path. Never use this for UI layouts, panels, reference boards, or editable labels; use native sections, frames, components, and natural-case Figma text instead. Use trusted assets only. Markup screening for scripts, event handlers, images and external references is best effort. For many files use figma_import_svg_files.",
+  inputSchema: external_exports.object({
     name: external_exports.string().trim().min(1).max(200),
-    svg: external_exports.string().trim().min(20).max(2e5).refine((value) => /^<svg[\s>]/i.test(value), "SVG content must begin with an <svg> element.").refine((value) => !/<\s*(script|iframe|foreignObject)\b/i.test(value), "SVG may not contain scripts, iframes, or foreignObject elements.").refine((value) => !/\son\w+\s*=/i.test(value), "SVG may not contain event handlers."),
+    svg: external_exports.string().trim().min(20).max(2e5).refine((value) => /^<svg[\s>]/i.test(value), "SVG content must begin with an <svg> element.").refine((value) => !/<\s*(script|iframe|foreignObject)\b/i.test(value), "SVG may not contain scripts, iframes, or foreignObject elements.").refine((value) => !/\son\w+\s*=/i.test(value), "SVG may not contain event handlers.").optional(),
+    path: external_exports.string().trim().min(1).max(1e3).optional().describe("Absolute path to an .svg file, as an alternative to inline svg."),
     ...position,
     parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
-    width: external_exports.number().finite().min(1).max(1e4).optional(),
+    width: external_exports.number().finite().min(1).max(1e4).optional().describe("Target width. If only one of width and height is given, the other follows the SVG's proportions."),
     height: external_exports.number().finite().min(1).max(1e4).optional(),
     opacity: opacity.optional()
+  }).refine((input) => Number(input.svg !== void 0) + Number(input.path !== void 0) === 1, "Provide exactly one of svg or path.")
+}, async (input) => {
+  try {
+    const { path, ...rest } = input;
+    if (path !== void 0) rest.svg = (await readSvgFile(path)).svg;
+    else assertSafeSvg(rest.svg);
+    return output(await sendCommand("importSvg", rest));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_import_svg_files", {
+  title: "Import many SVG files from disk into Figma",
+  description: "Import up to 100 .svg files in one validated batch. The server reads each absolute path itself (UTF-8, max 2 MB each, 24 MB total), screens for common active content and external links, and sends the markup directly to Figma. Use trusted assets only. Screening is best effort. Every file is checked before anything is imported; if any import fails, the plugin attempts to remove any imports already created. If only one of width and height is given the other follows the SVG's proportions. Returns the created node IDs per file. Name defaults to the file name without .svg; convert results to components with figma_create_components.",
+  inputSchema: {
+    files: external_exports.array(external_exports.object({
+      path: external_exports.string().trim().min(1).max(1e3).describe("Absolute path ending in .svg."),
+      name: external_exports.string().trim().min(1).max(200).optional().describe("Layer name. Defaults to the file name without .svg."),
+      parentId: nodeId.optional(),
+      x: external_exports.number().finite().min(-1e5).max(1e5).optional(),
+      y: external_exports.number().finite().min(-1e5).max(1e5).optional(),
+      width: external_exports.number().finite().min(1).max(1e4).optional(),
+      height: external_exports.number().finite().min(1).max(1e4).optional()
+    })).min(1).max(100)
   }
 }, async (input) => {
   try {
-    return output(await sendCommand("importSvg", input));
+    const files = [];
+    let total = 0;
+    for (const file2 of input.files) {
+      let read;
+      try {
+        read = await readSvgFile(file2.path);
+      } catch (error51) {
+        throw new Error(`No SVG files were imported: ${error51 instanceof Error ? error51.message : String(error51)}`);
+      }
+      total += read.bytes;
+      if (total > maxSvgBatchBytes) throw new Error("No SVG files were imported: the batch exceeds 24 MB. Split it into several calls.");
+      const { path, ...spec } = file2;
+      files.push({ ...spec, name: file2.name ?? svgFileStem(path), svg: read.svg });
+    }
+    return output(await sendCommand("importSvgFiles", { files }, 12e4));
   } catch (error51) {
     return failure(error51);
   }
@@ -33619,7 +33795,7 @@ server.registerTool("figma_style_node", {
 });
 server.registerTool("figma_create_color_tokens", {
   title: "Create named Figma colour tokens",
-  description: "Create or update named local Figma colour variables in one collection. Preserve the names used in the prompt exactly\u2014for example, Example blue, Example orange, Lilac, White, and Black\u2014then bind the returned token IDs to fills, strokes, or text rather than repeating hex values.",
+  description: "Create or update named local Figma colour variables in one collection. Preserve the supplied names exactly, such as Ink, Accent and Surface. Bind the returned token IDs to fills, strokes or text.",
   inputSchema: {
     collectionName: external_exports.string().trim().min(1).max(200).default("Campaign colours"),
     modeName: external_exports.string().trim().min(1).max(200).default("Default"),
@@ -33661,6 +33837,546 @@ server.registerTool("figma_set_auto_layout", {
 }, async (input) => {
   try {
     return output(await sendCommand("setAutoLayout", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var hexColorAlpha = external_exports.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/, "Use #RRGGBB or #RRGGBBAA, such as #336699 or #33669980.");
+var variableType = external_exports.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]);
+var variableScope = external_exports.enum([
+  "ALL_SCOPES",
+  "TEXT_CONTENT",
+  "CORNER_RADIUS",
+  "WIDTH_HEIGHT",
+  "GAP",
+  "ALL_FILLS",
+  "FRAME_FILL",
+  "SHAPE_FILL",
+  "TEXT_FILL",
+  "STROKE_COLOR",
+  "STROKE_FLOAT",
+  "EFFECT_FLOAT",
+  "EFFECT_COLOR",
+  "OPACITY",
+  "FONT_FAMILY",
+  "FONT_STYLE",
+  "FONT_WEIGHT",
+  "FONT_SIZE",
+  "LINE_HEIGHT",
+  "LETTER_SPACING",
+  "PARAGRAPH_SPACING",
+  "PARAGRAPH_INDENT"
+]);
+var variableAlias = external_exports.object({ alias: external_exports.string().trim().min(1).max(300).describe("Variable name (same collection first, then other local collections) or variable ID.") });
+var variableValue = external_exports.union([external_exports.string().max(1e4), external_exports.number().finite(), external_exports.boolean(), variableAlias]);
+var variableSpec = external_exports.object({
+  name: external_exports.string().trim().min(1).max(300).describe("Variable name; slashes create groups, such as color/brand/primary."),
+  type: variableType,
+  values: external_exports.record(external_exports.string().trim().min(1).max(200), variableValue).describe('One entry per mode name: a literal (#RRGGBB or #RRGGBBAA, number, string, boolean) or {alias: "variable name or id"}.'),
+  scopes: external_exports.array(variableScope).max(30).optional(),
+  description: external_exports.string().max(1e3).optional()
+}).superRefine((variable, context) => {
+  const entries = Object.entries(variable.values);
+  if (entries.length === 0) context.addIssue({ code: "custom", message: `Variable "${variable.name}" needs at least one mode value.` });
+  for (const [mode, value] of entries) {
+    if (typeof value === "object") continue;
+    const ok = variable.type === "COLOR" ? typeof value === "string" && /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(value) : variable.type === "FLOAT" ? typeof value === "number" : variable.type === "STRING" ? typeof value === "string" : typeof value === "boolean";
+    if (!ok) context.addIssue({ code: "custom", message: `Variable "${variable.name}", mode "${mode}": value does not match type ${variable.type}.` });
+  }
+});
+server.registerTool("figma_create_variables", {
+  title: "Create Figma variables with modes and aliases",
+  description: "Create or update up to 200 local COLOR, FLOAT, STRING or BOOLEAN variables. Inspect exact collection, variable and mode names first. An existing variable matching collection, name and type keeps its ID. Supply only the mode values or same-type aliases you want to change. Unknown names and modes can create new entries. A type mismatch fails the call. Alias by local variable ID or by name, searching this collection first. Returns IDs for figma_bind_variables.",
+  inputSchema: {
+    collectionName: external_exports.string().trim().min(1).max(200),
+    modes: external_exports.array(external_exports.string().trim().min(1).max(200)).min(1).max(40).refine((modes) => new Set(modes).size === modes.length, "Mode names must be unique."),
+    variables: external_exports.array(variableSpec).min(1).max(200)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("createVariables", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var bindableField = external_exports.enum([
+  "cornerRadius",
+  "topLeftRadius",
+  "topRightRadius",
+  "bottomLeftRadius",
+  "bottomRightRadius",
+  "itemSpacing",
+  "counterAxisSpacing",
+  "paddingLeft",
+  "paddingRight",
+  "paddingTop",
+  "paddingBottom",
+  "width",
+  "height",
+  "minWidth",
+  "maxWidth",
+  "minHeight",
+  "maxHeight",
+  "strokeWeight",
+  "opacity",
+  "fontSize",
+  "lineHeight",
+  "letterSpacing",
+  "visible",
+  "characters",
+  "fills",
+  "strokes"
+]);
+server.registerTool("figma_bind_variables", {
+  title: "Bind Figma variables to node properties",
+  description: "Bind local variables to node properties: numeric fields (corner radius, spacing, padding, size limits, stroke weight, opacity, font size, line height, letter spacing), visible (BOOLEAN), characters (STRING), and fills/strokes (COLOR, solid paints). Every binding is validated first (node, field applicability, variable type) and the batch attempts to restore earlier bindings if a later one fails. cornerRadius binds all four corners. Max 200 bindings.",
+  inputSchema: {
+    bindings: external_exports.array(external_exports.object({
+      nodeId,
+      field: bindableField,
+      variableId: tokenId,
+      paintIndex: external_exports.number().int().min(0).max(20).optional().describe("For fills/strokes: which paint to bind. Defaults to 0.")
+    })).min(1).max(200)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("bindVariables", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var styleName = external_exports.string().trim().min(1).max(300).describe("Style name; slashes create groups, such as Heading/H1.");
+var styleDescription = external_exports.string().max(1e3).optional();
+var measure = external_exports.union([external_exports.number().finite(), external_exports.object({ unit: external_exports.enum(["PIXELS", "PERCENT"]), value: external_exports.number().finite() })]);
+server.registerTool("figma_create_text_styles", {
+  title: "Create Figma text styles",
+  description: 'Create or update named local text styles in one batch (matched by name). Loads every font first and fails before any change if one is missing; use figma_list_fonts to check. lineHeight and letterSpacing take pixels or {unit: PIXELS | PERCENT, value}; lineHeight also accepts "auto". Returns style IDs for figma_apply_styles.',
+  inputSchema: {
+    styles: external_exports.array(external_exports.object({
+      name: styleName,
+      fontFamily: external_exports.string().trim().min(1).max(200),
+      fontStyle: external_exports.string().trim().min(1).max(200),
+      fontSize: external_exports.number().finite().min(1).max(1e3),
+      lineHeight: external_exports.union([measure, external_exports.literal("auto")]).optional(),
+      letterSpacing: measure.optional(),
+      textCase: external_exports.enum(["original", "upper", "lower", "title", "small-caps"]).optional(),
+      textDecoration: external_exports.enum(["none", "underline", "strikethrough"]).optional(),
+      description: styleDescription
+    })).min(1).max(100)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("createTextStyles", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var effectSpec = external_exports.object({
+  type: external_exports.enum(["DROP_SHADOW", "INNER_SHADOW", "LAYER_BLUR", "BACKGROUND_BLUR"]),
+  color: hexColorAlpha.optional().describe("Shadow colour, #RRGGBB or #RRGGBBAA. Defaults to black."),
+  opacity: opacity.optional().describe("Shadow alpha 0 to 1; overrides any alpha in color."),
+  offsetX: external_exports.number().finite().min(-1e4).max(1e4).optional(),
+  offsetY: external_exports.number().finite().min(-1e4).max(1e4).optional(),
+  radius: external_exports.number().finite().min(0).max(1e4),
+  spread: external_exports.number().finite().min(-1e4).max(1e4).optional(),
+  visible: external_exports.boolean().optional(),
+  blendMode: external_exports.string().trim().min(1).max(50).optional()
+}).superRefine((effect, context) => {
+  if ((effect.type === "DROP_SHADOW" || effect.type === "INNER_SHADOW") && (effect.offsetX === void 0 || effect.offsetY === void 0)) {
+    context.addIssue({ code: "custom", message: `${effect.type} needs offsetX and offsetY.` });
+  }
+});
+server.registerTool("figma_create_effect_styles", {
+  title: "Create Figma effect styles",
+  description: "Create or update named local effect styles (drop shadow, inner shadow, layer blur, background blur) in one batch, matched by name. Each style holds one or more effects. Validated before any change; returns style IDs for figma_apply_styles.",
+  inputSchema: {
+    styles: external_exports.array(external_exports.object({
+      name: styleName,
+      effects: external_exports.array(effectSpec).min(1).max(8),
+      description: styleDescription
+    })).min(1).max(100)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("createEffectStyles", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_create_paint_styles", {
+  title: "Create Figma paint styles",
+  description: "Create or update named local solid paint (colour) styles in one batch, matched by name. Optionally bind each style's colour to a local COLOR variable so it follows variable modes. Validated before any change; returns style IDs for figma_apply_styles.",
+  inputSchema: {
+    styles: external_exports.array(external_exports.object({
+      name: styleName,
+      color: hexColorAlpha,
+      opacity: opacity.optional().describe("Paint opacity 0 to 1; overrides any alpha in color."),
+      colorVariableId: tokenId.optional().describe("Optional local COLOR variable ID to bind to the paint."),
+      description: styleDescription
+    })).min(1).max(100)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("createPaintStyles", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_apply_styles", {
+  title: "Apply Figma styles to a node",
+  description: "Apply local text, effect, fill and/or stroke styles to one node by style ID (from the create-style tools or figma_list_design_system_assets). Checks every style exists, has the right type, and suits the node before changing anything, and attempts to restore earlier changes if one fails. For library styles by key, use figma_apply_design_style.",
+  inputSchema: external_exports.object({
+    nodeId,
+    textStyleId: tokenId.optional(),
+    effectStyleId: tokenId.optional(),
+    fillStyleId: tokenId.optional(),
+    strokeStyleId: tokenId.optional()
+  }).refine((input) => input.textStyleId || input.effectStyleId || input.fillStyleId || input.strokeStyleId, "Provide at least one style ID.")
+}, async (input) => {
+  try {
+    return output(await sendCommand("applyStyles", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var createComponentsSchema = external_exports.object({
+  nodeIds: external_exports.array(nodeId).min(1).max(100),
+  names: external_exports.array(external_exports.string().trim().min(1).max(300)).min(1).max(100).optional().describe('Optional new names, one per node ID, in the same order. Slashes are kept, so "flags/NZ" is grouped under "flags" in Figma.'),
+  descriptions: external_exports.array(external_exports.string().max(1e4)).min(1).max(100).optional().describe("Optional component descriptions, one per node ID. Figma searches descriptions, so include terms people will look for."),
+  descriptionMarkdowns: external_exports.array(external_exports.string().max(1e4)).min(1).max(100).optional().describe("Optional rich-text descriptions, one per node ID, set where Figma supports descriptionMarkdown.")
+});
+server.registerTool("figma_create_components", {
+  title: "Convert Figma frames into components",
+  description: "Convert existing current-page frames (or groups) into components in place, keeping their position and children; an imported SVG frame or group is enough, it needs no auto-layout. Optional names rename each result. Checks all targets first, including ancestry under instances, components, sets or another target. If a native conversion later fails, inspect the reported IDs before continuing. Max 100.",
+  inputSchema: createComponentsSchema
+}, async (input) => {
+  for (const field of ["names", "descriptions", "descriptionMarkdowns"]) {
+    if (input[field] && input[field].length !== input.nodeIds.length) return failure(new Error(`${field} must have one entry per node ID.`));
+  }
+  try {
+    return output(await sendCommand("createComponents", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_set_description", {
+  title: "Set descriptions on components, styles and variables",
+  description: "Set the description (searchable in Figma) on existing components, component sets, styles or variables by ID, up to 100 per call. Every ID is resolved and checked first and the batch attempts to restore earlier descriptions if a write fails. Variable IDs start with VariableID:, style IDs with S:, anything else is a node ID.",
+  inputSchema: {
+    items: external_exports.array(external_exports.object({
+      id: tokenId,
+      description: external_exports.string().max(1e4),
+      descriptionMarkdown: external_exports.string().max(1e4).optional().describe("Optional rich-text description, set only where Figma supports it.")
+    })).min(1).max(100)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("setDescription", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_set_instance_properties", {
+  title: "Set properties on component instances",
+  description: `On existing instances, set variant properties and exposed TEXT, BOOLEAN and INSTANCE_SWAP properties with instance.setProperties, for up to 100 instances per call. Use it to override labels, toggles and swaps in composites (a button inside a dialog, a flag inside a row). Property names may be the exposed key (for example "Label#1:0") or the plain name. Every instance and value is checked first (property exists, value type, variant option, swap target is a component) and the batch attempts to restore earlier values if a write fails. Read the keys from figma_create_component_instance's componentProperties.`,
+  inputSchema: {
+    items: external_exports.array(external_exports.object({
+      nodeId,
+      properties: external_exports.record(external_exports.string().trim().min(1).max(300), external_exports.union([external_exports.string().max(1e4), external_exports.boolean()])).refine((value) => Object.keys(value).length > 0, "Provide at least one property.")
+    })).min(1).max(100)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("setInstanceProperties", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_unbind_variables", {
+  title: "Remove Figma variable bindings",
+  description: "Remove variable bindings from node properties, the reverse of figma_bind_variables (same nodeId, field and optional paintIndex; variableId is not needed). The property keeps its current resolved value as a literal. cornerRadius unbinds all four corners. Every binding is checked first. Re-read affected fields after a failure. Max 200.",
+  inputSchema: {
+    bindings: external_exports.array(external_exports.object({
+      nodeId,
+      field: bindableField,
+      paintIndex: external_exports.number().int().min(0).max(20).optional().describe("For fills/strokes: which paint to unbind. Defaults to 0.")
+    })).min(1).max(200)
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("unbindVariables", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_get_component_keys", {
+  title: "Get component and component set keys",
+  description: `Return each component's or component set's key (and, for sets, the variant IDs, keys, names and properties) so instance-swap preferredValues can be built: each result has preferredValue {type, key}. Pass up to 100 ids, a namePrefix such as "flags/" to search local components on every page (variants are folded into their set), or both.`,
+  inputSchema: external_exports.object({
+    ids: external_exports.array(nodeId).max(100).optional(),
+    namePrefix: external_exports.string().trim().min(1).max(300).optional().describe("Case-insensitive name prefix, such as flags/."),
+    limit: external_exports.number().int().min(1).max(500).default(100).describe("Maximum name-prefix matches.")
+  }).refine((input) => (input.ids?.length ?? 0) > 0 || input.namePrefix, "Provide ids or namePrefix.")
+}, async (input) => {
+  try {
+    return output(await sendCommand("getComponentKeys", input, 6e4));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var combineVariantsSchema = external_exports.object({
+  componentIds: external_exports.array(nodeId).min(1).max(200),
+  name: external_exports.string().trim().min(1).max(300),
+  layout: external_exports.strictObject({
+    columns: external_exports.number().int().min(1).max(50),
+    gapX: external_exports.number().finite().min(0).max(1e3).default(16),
+    gapY: external_exports.number().finite().min(0).max(1e3).default(16),
+    padding: external_exports.number().finite().min(0).max(1e3).default(24)
+  }).optional()
+});
+server.registerTool("figma_combine_as_variants", {
+  title: "Combine components into a variant set",
+  description: 'Combine standalone components into a component set. Each component name must already be in "Property=Value, Property=Value" form with the same property names across all components and no duplicate combinations; this is validated first and the parsed properties are returned. Optionally arrange the variants in a grid with padding and a white fill so the set reads as a labelled grid.',
+  inputSchema: combineVariantsSchema
+}, async (input) => {
+  try {
+    return output(await sendCommand("combineAsVariants", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var componentPropertyAdd = external_exports.object({
+  name: external_exports.string().trim().min(1).max(200),
+  type: external_exports.enum(["TEXT", "BOOLEAN", "INSTANCE_SWAP"]),
+  defaultValue: external_exports.union([external_exports.string().max(1e4), external_exports.boolean()]).describe("TEXT takes a string, BOOLEAN takes true or false, and INSTANCE_SWAP takes a component ID."),
+  preferredValues: external_exports.array(external_exports.object({ type: external_exports.enum(["COMPONENT", "COMPONENT_SET"]), key: external_exports.string().trim().min(1).max(300) })).max(100).optional().describe("INSTANCE_SWAP only: preferred components by key.")
+}).superRefine((property, context) => {
+  const ok = property.type === "BOOLEAN" ? typeof property.defaultValue === "boolean" : typeof property.defaultValue === "string";
+  if (!ok) context.addIssue({ code: "custom", message: `Property "${property.name}": defaultValue does not match type ${property.type}.` });
+  if (property.preferredValues && property.type !== "INSTANCE_SWAP") context.addIssue({ code: "custom", message: "Only INSTANCE_SWAP accepts preferredValues." });
+});
+server.registerTool("figma_component_properties", {
+  title: "Add and link Figma component properties",
+  description: "Add TEXT, BOOLEAN or INSTANCE_SWAP properties on a component or component set and link them to characters, visible or mainComponent on its child layers. Use a layer inside a variant for a component set. Existing VARIANT properties support renaming only. Use figma_combine_as_variants to create variants. Returns Figma's actual property keys. Inspect affected layers after any failure.",
+  inputSchema: external_exports.object({
+    nodeId,
+    add: external_exports.array(componentPropertyAdd).max(50).default([]),
+    edit: external_exports.array(external_exports.object({
+      propertyName: external_exports.string().trim().min(1).max(300).describe("Existing property name or full key."),
+      newName: external_exports.string().trim().min(1).max(200).optional(),
+      defaultValue: external_exports.union([external_exports.string().max(1e4), external_exports.boolean()]).optional(),
+      preferredValues: external_exports.array(external_exports.object({ type: external_exports.enum(["COMPONENT", "COMPONENT_SET"]), key: external_exports.string().trim().min(1).max(300) })).max(100).optional()
+    })).max(50).default([]),
+    references: external_exports.array(external_exports.object({
+      layerId: nodeId,
+      property: external_exports.enum(["characters", "visible", "mainComponent"]),
+      propertyName: external_exports.string().trim().min(1).max(300).describe("Name of a property being added in this call, or an existing property name or key.")
+    })).max(200).default([])
+  }).refine((input) => input.add.length + input.edit.length + input.references.length > 0, "Provide add, edit or references.")
+}, async (input) => {
+  try {
+    return output(await sendCommand("componentProperties", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+server.registerTool("figma_create_page", {
+  title: "Create a Figma page",
+  description: "Create a new page in the open Figma file. Fails if a page with that exact name exists. Optionally switch to the new page. Use figma_list_pages to check existing pages and figma_navigate_to_page to move between them.",
+  inputSchema: {
+    name: external_exports.string().trim().min(1).max(200),
+    switchTo: external_exports.boolean().default(false).describe("Make the new page current.")
+  }
+}, async (input) => {
+  try {
+    return output(await sendCommand("createPage", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var layoutPadding = external_exports.union([
+  external_exports.number().finite().min(0).max(1e3),
+  external_exports.strictObject({ top: sidePaddingValue.optional(), right: sidePaddingValue.optional(), bottom: sidePaddingValue.optional(), left: sidePaddingValue.optional() }).refine((sides) => Object.keys(sides).length > 0, "Provide at least one padding side.")
+]);
+var layoutFieldNames = [
+  "direction",
+  "primaryAxisSizing",
+  "counterAxisSizing",
+  "primaryAxisAlign",
+  "counterAxisAlign",
+  "itemSpacing",
+  "counterAxisSpacing",
+  "wrap",
+  "padding",
+  "strokesIncludedInLayout",
+  "layoutSizingHorizontal",
+  "layoutSizingVertical",
+  "layoutPositioning",
+  "layoutGrow",
+  "layoutAlign"
+];
+var setLayoutSchema = external_exports.strictObject({
+  nodeId: nodeId.optional().describe("Target node ID. Omit only when exactly one node is selected."),
+  direction: external_exports.enum(["none", "horizontal", "vertical"]).optional(),
+  primaryAxisSizing: layoutSizing.optional(),
+  counterAxisSizing: layoutSizing.optional(),
+  primaryAxisAlign: primaryAxisAlign.optional(),
+  counterAxisAlign: counterAxisAlign.optional(),
+  itemSpacing: external_exports.number().finite().min(0).max(1e3).optional(),
+  counterAxisSpacing: external_exports.number().finite().min(0).max(1e3).optional(),
+  wrap: external_exports.boolean().optional(),
+  padding: layoutPadding.optional(),
+  strokesIncludedInLayout: external_exports.boolean().optional(),
+  layoutSizingHorizontal: layoutSizing.optional().describe("Child sizing on the horizontal axis regardless of layout direction."),
+  layoutSizingVertical: layoutSizing.optional().describe("Child sizing on the vertical axis regardless of layout direction."),
+  layoutPositioning: external_exports.enum(["AUTO", "ABSOLUTE"]).optional(),
+  layoutGrow: external_exports.union([external_exports.literal(0), external_exports.literal(1)]).optional(),
+  layoutAlign: external_exports.enum(["MIN", "CENTER", "MAX", "STRETCH", "INHERIT"]).optional()
+}).refine((input) => layoutFieldNames.some((field) => input[field] !== void 0), "Provide at least one layout field to change.");
+server.registerTool("figma_set_layout", {
+  title: "Set Figma auto-layout and child sizing",
+  description: "Fine-grained auto-layout control on a frame, component or instance, plus layout settings for children. Only provided fields change. Container fields: direction (none/horizontal/vertical), primaryAxisSizing and counterAxisSizing (FIXED/HUG/FILL; FILL needs an auto-layout parent), primaryAxisAlign, counterAxisAlign, itemSpacing, counterAxisSpacing (needs wrap), wrap (horizontal only), padding (number or per-side object), strokesIncludedInLayout. Child fields: layoutSizingHorizontal/Vertical, layoutPositioning (AUTO/ABSOLUTE), layoutGrow, layoutAlign. Validated before changing; a failed write attempts to restore earlier values. figma_set_auto_layout remains available for the simple case.",
+  inputSchema: setLayoutSchema
+}, async (input) => {
+  try {
+    return output(await sendCommand("setLayout", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
+var batchStepId = external_exports.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,39}$/);
+var batchNodeRef = external_exports.strictObject({ from: batchStepId, index: external_exports.number().int().min(0).max(11).default(0) });
+var batchNode = external_exports.union([nodeId, batchNodeRef]);
+var batchParallelFields = ["names", "descriptions", "descriptionMarkdowns"];
+var batchVariants = combineVariantsSchema.shape;
+var batchFrame = createFrameSchema.shape;
+var batchInstance = createInstanceSchema.shape;
+var batchLayout = setLayoutSchema.shape;
+var batchActions = {
+  createFrame: { schema: external_exports.strictObject({ ...batchFrame, parentId: batchNode.optional() }), refs: (a) => [a.parentId], writes: () => 1, outputs: () => 1 },
+  setLayout: { schema: external_exports.strictObject({ ...batchLayout, nodeId: batchNode }).refine((a) => layoutFieldNames.some((f) => a[f] !== void 0), "Provide at least one field to change."), refs: (a) => [a.nodeId], writes: () => 1, outputs: () => 0 },
+  renameNodes: {
+    schema: external_exports.strictObject({ renames: external_exports.array(external_exports.strictObject({ ...renameNodesSchema.shape.renames.element.shape, nodeId: batchNode, expectedName: external_exports.string().max(500) })).min(1).max(12) }),
+    refs: (a) => a.renames.map((r) => r.nodeId),
+    writes: (a) => a.renames.length,
+    outputs: () => 0
+  },
+  createComponents: {
+    schema: external_exports.strictObject({ ...createComponentsSchema.shape, nodeIds: external_exports.array(batchNode).min(1).max(12) }).refine(
+      (a) => batchParallelFields.every((f) => a[f] === void 0 || a[f].length === a.nodeIds.length),
+      "Names and descriptions must match the number of input nodes."
+    ),
+    refs: (a) => a.nodeIds,
+    writes: (a) => a.nodeIds.length,
+    outputs: (a) => a.nodeIds.length
+  },
+  combineAsVariants: { schema: external_exports.strictObject({ ...batchVariants, componentIds: external_exports.array(batchNode).min(1).max(12) }), refs: (a) => a.componentIds, writes: (a) => a.componentIds.length + 1, outputs: () => 1 },
+  createComponentInstance: {
+    // Only same-page local components/sets in an ordered batch. No library imports.
+    schema: external_exports.strictObject({
+      name: batchInstance.name,
+      x: batchInstance.x,
+      y: batchInstance.y,
+      componentId: batchNode,
+      parentId: batchNode.optional(),
+      variantProperties: batchInstance.variantProperties,
+      componentProperties: batchInstance.componentProperties
+    }),
+    refs: (a) => [a.componentId, a.parentId],
+    writes: () => 1,
+    outputs: () => 1
+  }
+};
+var batchStep = external_exports.discriminatedUnion("action", Object.entries(batchActions).map(
+  ([action, spec]) => external_exports.strictObject({ id: batchStepId, action: external_exports.literal(action), input: spec.schema })
+));
+function validateBatchFields({ action, input }, issue2) {
+  if (action === "createFrame") {
+    if (input.noFill && (input.fillColor !== void 0 || input.fillTokenId !== void 0)) issue2("noFill conflicts with a fill colour or token.");
+    if (input.layout === "none" && Object.keys(frameLayoutExtras).some((key) => input[key] !== void 0)) issue2("Frame layout options require auto-layout.");
+    if (input.counterAxisAlign === "BASELINE" && input.layout !== "horizontal") issue2("BASELINE requires horizontal layout.");
+    if (!input.parentId && [input.primaryAxisSizing, input.counterAxisSizing].includes("FILL")) issue2("FILL requires an auto-layout parent.");
+  }
+  if (action === "setLayout") {
+    if (input.direction === "none" && ["padding", "itemSpacing", "counterAxisSpacing", "wrap", "primaryAxisSizing", "counterAxisSizing", "primaryAxisAlign", "counterAxisAlign", "strokesIncludedInLayout"].some((key) => input[key] !== void 0)) issue2("Container fields conflict with direction none.");
+    if (input.direction === "vertical" && (input.wrap !== void 0 || input.counterAxisAlign === "BASELINE")) issue2("Wrapping and BASELINE require horizontal layout.");
+    if (input.counterAxisSpacing !== void 0 && (input.wrap === false || input.direction === "vertical")) issue2("counterAxisSpacing requires wrapping.");
+  }
+}
+function acceptsBatchSource(action, fieldIndex, source) {
+  if (action === "createComponents") return source === "createFrame";
+  if (action === "combineAsVariants") return source === "createComponents";
+  if (action === "createComponentInstance" && fieldIndex === 0) return source === "createComponents" || source === "combineAsVariants";
+  if (action === "createComponentInstance" || action === "createFrame") return source === "createFrame" || source === "createComponents";
+  return true;
+}
+var batchInputSchema = external_exports.strictObject({
+  contextId: external_exports.uuid().describe("Copy plugin.batchContextId from a fresh figma_bridge_status result. Expires on reconnect."),
+  pageId: nodeId.describe("The page ID confirmed by figma_bridge_status."),
+  steps: external_exports.array(batchStep).min(1).max(12)
+}).superRefine(({ steps }, ctx) => {
+  const previous = /* @__PURE__ */ new Map();
+  let writes = 0;
+  steps.forEach((step, index) => {
+    const spec = batchActions[step.action];
+    const issue2 = (message) => ctx.addIssue({ code: "custom", path: ["steps", index], message });
+    if (previous.has(step.id)) issue2(`Duplicate step ID "${step.id}".`);
+    validateBatchFields(step, issue2);
+    const targets = /* @__PURE__ */ new Set();
+    for (const [fieldIndex, value] of spec.refs(step.input).entries()) {
+      if (value === void 0) continue;
+      const key = JSON.stringify(value);
+      if (targets.has(key)) issue2("A batch action cannot repeat the same target.");
+      targets.add(key);
+      if (typeof value === "string") continue;
+      const source = previous.get(value.from);
+      if (!source || value.index >= source.count) issue2(`Reference ${value.from}[${value.index}] must refer to a created node from an earlier step.`);
+      else if (!acceptsBatchSource(step.action, fieldIndex, source.action)) issue2(`Incompatible reference from ${source.action} to ${step.action}.`);
+    }
+    previous.set(step.id, { action: step.action, count: spec.outputs(step.input) });
+    writes += spec.writes(step.input);
+  });
+  if (writes > 32) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit one batch to at most 32 node writes." });
+  if (Buffer.byteLength(JSON.stringify(steps)) > 65536) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit batch steps to 64 KiB total." });
+});
+function requireBatchResult(input, result) {
+  const invalid = () => {
+    throw new Error(`Incomplete or inconsistent batch reply. Outcome is unknown. Inspect page ${input.pageId} before retrying.`);
+  };
+  const ids = (values) => Array.isArray(values) && values.every((id) => typeof id === "string" && id.trim()) && new Set(values).size === values.length;
+  const matches = (entry, step) => step && entry?.id === step.id && entry.action === step.action;
+  if (typeof result?.ok !== "boolean" || result.pageId !== input.pageId || !Array.isArray(result.completed) || !Array.isArray(result.unattempted)) invalid();
+  const known = /* @__PURE__ */ new Map();
+  for (const [i, entry] of result.completed.entries()) {
+    const step = input.steps[i];
+    if (!matches(entry, step) || !ids(entry.createdNodeIds) || !ids(entry.mutatedNodeIds)) invalid();
+    const spec = batchActions[step.action];
+    if (entry.createdNodeIds.length !== spec.outputs(step.input)) invalid();
+    const targets = spec.refs(step.input).map((ref) => typeof ref === "object" ? known.get(ref.from)?.[ref.index] : ref);
+    const expected = step.action === "combineAsVariants" ? [...entry.createdNodeIds, ...targets] : ["setLayout", "renameNodes"].includes(step.action) ? targets : [];
+    if (entry.mutatedNodeIds.some((id) => !expected.includes(id)) || step.action !== "renameNodes" && entry.mutatedNodeIds.length !== expected.length) invalid();
+    known.set(step.id, entry.createdNodeIds);
+  }
+  const firstIncomplete = result.completed.length;
+  if (result.ok) {
+    if (firstIncomplete !== input.steps.length || result.failed !== void 0 || result.unattempted.length) invalid();
+  } else {
+    const failed = result.failed;
+    if (!matches(failed, input.steps[firstIncomplete]) || typeof failed.error !== "string" || !failed.error.trim() || typeof failed.mayHaveChangedCanvas !== "boolean") invalid();
+    for (const field of ["createdNodeIds", "mutatedNodeIds", "uncertainNodeIds"]) if (failed[field] !== void 0 && !ids(failed[field])) invalid();
+    const remaining = input.steps.slice(firstIncomplete + 1);
+    if (result.unattempted.length !== remaining.length || result.unattempted.some((entry, i) => !matches(entry, remaining[i]))) invalid();
+  }
+  return result;
+}
+server.registerTool("figma_run_batch", {
+  title: "Run ordered Figma actions in one batch",
+  description: "Run up to 12 approved native actions in the order specified. Confirm the Figma page and connection using figma_bridge_status. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Require expectedName for renames. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. The batch stops at the first failure, reports completed IDs, the failed step and unattempted steps, and does not roll back successful edits. Inspect failures before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
+  inputSchema: batchInputSchema
+}, async (input) => {
+  try {
+    const result = requireBatchResult(input, await sendCommand("runBatch", input, 12e4));
+    return { ...output(result), ...result?.ok === false ? { isError: true } : {} };
   } catch (error51) {
     return failure(error51);
   }

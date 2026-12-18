@@ -38,11 +38,50 @@ Compositions and `figma_copy_image_fill` switch an inherited CROP to centered FI
 
 ### Colour-token workflow
 
-When a prompt names colours, call `figma_create_color_tokens` before creating artwork. Preserve the supplied names exactly (for example, `Example blue`, `Example orange`, `Lilac`, `White`, and `Black`) and provide their hex values. Use the returned `fillTokenId` or `strokeTokenId` on frames and shapes, and `fillTokenId` on text. This keeps the artwork bound to one reusable source of truth instead of scattering raw hex values across layers.
+When a prompt names colours, call `figma_create_color_tokens` before creating artwork. Preserve the supplied names exactly (for example, `Ink`, `Accent` and `Surface`) and provide their hex values. Use the returned `fillTokenId` or `strokeTokenId` on frames and shapes, and `fillTokenId` on text. This keeps the artwork bound to one reusable source of truth instead of scattering raw hex values across layers.
+
+### Design-system build workflow
+
+Keep the IDs returned at each step when building a design system.
+
+1. `figma_create_page` for each area (foundations, components), then `figma_create_variables` for colour, spacing, radius and string/boolean variables, with modes and aliases (primitives first, then semantic variables that alias them).
+2. `figma_create_text_styles`, `figma_create_effect_styles` and `figma_create_paint_styles`; use `figma_apply_styles` to attach them to nodes.
+3. Build each component as a frame with `figma_create_frame`/`figma_set_layout`, bind its spacing, radius and fills with `figma_bind_variables`, then `figma_create_components` (with `names` and `descriptions`) to convert the frames in place.
+4. Name variants `Property=Value, Property=Value` with `figma_rename_nodes`, then `figma_combine_as_variants`, and add and link TEXT/BOOLEAN/INSTANCE_SWAP properties with `figma_component_properties`.
+
+Try the workflow on an approved scratch page first. Input checks catch many mistakes before a write, but a Figma error may leave completed edits and part of the failed step in place. Inspect the page before retrying. Automated tests simulate the Figma API.
+
+### Imported artwork and searchable components
+
+Use `figma_import_svg_files` or `figma_import_svg` with `path` for approved, trusted local artwork. The server reads absolute `.svg` paths directly (UTF-8, at most 2 MB per file, 24 MB total and 100 files per call). It drops a leading byte-order mark. Screening for common active content and external references is best effort. A file rejected by screening stops the call before import. Supplying just `width` or `height` preserves the proportions. If Figma fails during import, the plugin attempts to remove the new nodes and reports IDs where cleanup is uncertain.
+
+Convert the results with `figma_create_components`, naming them with a slash path such as `flags/NZ` (Figma groups components by the part before the slash) and giving each a `description` containing the words people will search for. Use `figma_set_description` to add or fix descriptions on existing components, component sets, styles and variables.
 
 ## Tool reference
 
-The bridge keeps its command surface intentionally narrow. It exposes the following controlled operations rather than arbitrary Plugin API code:
+An in-place conversion or newly combined set may remain after a later failure. Check the reported component and set IDs and continue from the last confirmed state.
+
+The following tools expose specific Figma operations.
+
+- `figma_run_batch` — make one round trip for up to 12 ordered native mutations on a verified page and connection. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
+
+- `figma_create_variables` — create or update up to 200 local COLOR, FLOAT, STRING or BOOLEAN variables in one collection per call. Get exact collection and mode names from `figma_list_design_system_assets` → `variables.localCollections`. Match `variables.local[].collectionId` and check values by mode ID with `figma_list_page_tokens`. Matching the collection name, variable name and type keeps the ID. Supply just the mode values or same-type aliases you intend to change. Other modes retain their values. Aliases accept local IDs or names, including forward references within this variable list. A typo in a collection, variable or declared mode name can create a new entry.
+- `figma_bind_variables` — bind variables to numeric, boolean, text and paint properties (`fills`/`strokes` take COLOR variables). Validate first; inspect affected fields after a write failure.
+- `figma_create_text_styles` / `figma_create_effect_styles` / `figma_create_paint_styles` — create or update named local styles in batches, matched by name. Text styles load their fonts first; paint styles can bind a colour variable.
+- `figma_apply_styles` — apply local text, effect, fill and stroke styles to one node by ID. Mixed style IDs require range-aware editing. Restoring an ID alone may leave changes to local formatting after a failure.
+- `figma_create_components` — convert frames or groups (including imported SVG frames) in place, with optional `names`, `descriptions` and `descriptionMarkdowns`. Targets must be outside instances, components and sets. Avoid including both a container and its descendant.
+- `figma_set_description` — set the searchable description on components, component sets, styles or variables by ID, up to 100.
+- `figma_combine_as_variants` — combine sibling components named `Property=Value, ...` into a component set, validating the properties and optionally laying the variants out in a padded white grid.
+- `figma_component_properties` — add or edit TEXT, BOOLEAN and INSTANCE_SWAP properties and link them to layers using the keys Figma returns. Existing VARIANT definitions support renaming only.
+- `figma_create_page` — create a page, optionally switching to it.
+- `figma_set_layout` — change only the supplied auto-layout fields (direction, axis sizing and alignment, spacing, wrap, padding, strokes) and child layout fields (sizing, positioning, grow, align). `figma_set_auto_layout` still works for the simple case.
+- `figma_create_component_instance` — also accepts a variant's component ID, or a component set ID with `variantProperties` such as `{size: "md", state: "default"}` (unspecified properties keep the default variant); returns `instanceId` and the instance's own exposed `componentProperties`. `figma_list_design_system_assets` reads a variant's definitions from its component set.
+- `figma_set_instance_properties` — set variant properties and exposed TEXT, BOOLEAN and INSTANCE_SWAP properties on up to 100 instances, so composites can override labels, toggles and swaps.
+- `figma_unbind_variables` — remove bindings using the same fields as `figma_bind_variables`. Check the resolved value after editing. Mixed text bindings require range-aware editing.
+- `figma_get_component_keys` — keys for component and component set IDs, or for a name prefix such as `flags/`, with variant IDs and ready-made `preferredValue` entries for instance-swap properties.
+- `figma_duplicate_node` — optional `parentId`, `x` and `y` place the copy in the right parent. `figma_create_rectangle`, `figma_create_ellipse` and `figma_create_frame` accept `noFill`, and `fillOpacity: 0` without a colour also removes the fill; `fillOpacity`/`strokeOpacity` now apply to bound token paints.
+- `figma_query_page_nodes` — `selector` now works: TYPE, `*`, `[name=..]`, `[name*=..]`, `[name^=..]`, `[name$=..]`, `[type=..]`, `[visible=..]`, with space (descendant) and `>` (child). Figma's plugin API has no built-in selector engine, so anything else is rejected with an error.
+- `figma_import_svg_files` — import up to 100 SVG files from absolute paths, read and screened by the server, returning node IDs per file. `figma_import_svg` also accepts `path` instead of inline `svg`.
 
 - `figma_create_frame` — exact dimensions, solid fill/stroke, clipping, auto-layout, and optional parent.
 - `figma_create_rectangle` / `figma_create_ellipse` — graphic blocks, CTA backgrounds, and simple devices.
@@ -56,6 +95,7 @@ The bridge keeps its command surface intentionally narrow. It exposes the follow
 - `figma_inspect_canvas_layout` — list native sections and the occupied canvas envelope, or collision-check an existing/proposed placement against visible siblings.
 - `figma_screenshot` — return a PNG for a selected node or the visible page.
 - `figma_move_resize_reparent`, `figma_set_selection`, `figma_duplicate_node` — controlled structural editing.
+- `figma_rename_nodes` — rename up to 100 frames or layers after preflight. Supply each current `expectedName` to guard against stale names. This guard is required in `figma_run_batch` and optional in a standalone call.
 - `figma_read_text` / `figma_update_text` — inspect and replace existing editable text with its current fonts loaded first.
 - `figma_set_text_case` — display existing natural-case copy as uppercase, lowercase, title case, small caps, or original without rewriting its characters.
 - `figma_read_copy` — compact, ordered text IDs/copy/bounds/visibility for external-source diffing.
@@ -99,3 +139,25 @@ The canvas bridge listens only on localhost (`127.0.0.1`), so it is not reachabl
 If comment support is enabled, the server sends the saved token only to Figma's configured API endpoint in an `X-Figma-Token` header. The plugin UI passes a newly entered token directly to the authenticated localhost bridge, clears the field immediately, and never sends it through the plugin main thread or stores it in the Figma document. Secure storage is macOS Keychain, Windows CurrentUser DPAPI, or Linux Secret Service; when none is usable, the UI reports a session-only fallback. Environment variables remain available for managed setups. Grant only the comment scopes you need. Canvas tools continue to work without a token.
 
 The preference store is created with user-only file permissions. It contains guidance you explicitly ask the LLM to remember, not Figma document contents. No preference is learned or written automatically.
+
+## Ordered batch example
+
+Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds` and `parentId`, supply a page-local ID or a reference to a compatible node created earlier in this call. The optional zero-based `index` defaults to zero. References cannot read other result fields, access another batch, or use a layout or rename action as a source. Forward references and repeated targets within an action fail validation.
+
+```json
+{
+  "contextId": "<plugin.batchContextId from bridge status>",
+  "pageId": "<plugin.pageId from bridge status>",
+  "steps": [
+    {"id": "draft", "action": "createFrame", "input": {"name": "Button", "width": 120, "height": 44}},
+    {"id": "master", "action": "createComponents", "input": {"nodeIds": [{"from": "draft"}]}},
+    {"id": "instance", "action": "createComponentInstance", "input": {"componentId": {"from": "master"}, "x": 300}}
+  ]
+}
+```
+
+The server checks action shapes, supported references and limits before dispatch (12 steps, 32 direct node writes, 64 KiB of step inputs). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
+
+The first failure stops the batch. Read `completed`, `failed` and `unattempted`. Inspect `createdNodeIds`, `mutatedNodeIds` and `uncertainNodeIds` on the failed step. An `undoWarning` means Figma could not confirm the undo boundary. Completed edits remain. A timeout, disconnect or inconsistent reply after dispatch leaves the outcome unknown. Recheck the same page and retry only work confirmed missing.
+
+For a logo library, import approved local SVGs first with `figma_import_svg_files`. Feed the returned frame IDs into one `createComponents` step and name them consistently, for example `Theme=Light, Mark=Wordmark` and `Theme=Light, Mark=Icon`. Reference those component IDs by index in `combineAsVariants`, then place a test instance.

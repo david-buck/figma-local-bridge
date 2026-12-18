@@ -1,7 +1,7 @@
 # Plan 004: Report secure credential removal failures truthfully
 
 > Executor: follow each step, honor boundaries, run the gates, and report evidence. Reviewer maintains the index.
-> Drift check: `git diff --stat 923c6bb..HEAD -- credential-store.mjs test/credential-store.test.mjs test/api-credentials.test.mjs`. Compare current functions against excerpts; earlier approved plans may change the same file outside this plan's target functions.
+> Drift check: `git diff --stat v0.13.0..HEAD -- credential-store.mjs test/credential-store.test.mjs test/api-credentials.test.mjs`. Compare current functions against excerpts; earlier approved plans may change the same file outside this plan's target functions.
 
 ## Status
 - Priority: P1
@@ -9,13 +9,13 @@
 - Risk: LOW
 - Category: security
 - Depends on: none functionally; serialize all plugin/code.js plans (001, 003, 005, 006) to avoid concurrent edits.
-- Planned at: 923c6bb, 2026-09-08.
+- Planned at: v0.13.0, 2026-09-08.
 
 ## Why this matters
 macOS and Linux credential lookups treat any nonzero command status as absence. Their delete methods therefore accept deletion failure when a follow-up lookup also fails. The server can return cleared:true although the saved credential still exists.
 
 ## Current state
-Repository: the Figma Local Bridge checkout. Node >=20, ESM JavaScript, MCP SDK and Zod. server.mjs owns stdio/HTTP orchestration; plugin/code.js executes a narrow Figma Plugin API command set; credential-store.mjs isolates OS credential storage. Tests use node:test, assert/strict and VM Figma mocks. There is no typecheck or lint script.
+Run commands from the [repository root](../). Node >=20, ESM JavaScript, MCP SDK and Zod. server.mjs owns stdio/HTTP orchestration; plugin/code.js executes a narrow Figma Plugin API command set; credential-store.mjs isolates OS credential storage. Tests use node:test, assert/strict and VM Figma mocks. There is no typecheck or lint script.
 ```js
 credential-store.mjs:48
 if (result.code !== 0) return null;
@@ -31,10 +31,10 @@ Preserve documented constraints: local-only canvas bridge, explicit scoped mutat
 
 ## Scope
 Only modify: `credential-store.mjs`, `test/credential-store.test.mjs`, `test/api-credentials.test.mjs`. The integration executor may regenerate dist/server.mjs once after all source changes using npm run build.
-Out of scope: the a separate checkout mirror, personal/installed plugins, live Figma documents, dependencies/lockfile, version bumps, unrelated commands, deployment, remote pushes, main-branch changes. Do not apply the advisor skill to implementation.
+Out of scope: external mirrors, locally installed plugins, live Figma documents, dependencies/lockfile, version bumps, unrelated commands, deployment, remote pushes, main-branch changes. Do not apply the advisor skill to implementation.
 
 ## Git workflow
-Use the shared executor's isolated worktree, starting at 923c6bb on advisor/figma-improve-20260908 (choose a unique suffix if already used). Never switch the original checkout. Commit logical fixes in that worktree only, imperative messages matching "Restore SVG safety validation". No merge, push, or PR. An executor with multiple workers must assign exclusive file ownership.
+Use the shared executor's isolated worktree, starting at v0.13.0 on advisor/figma-improve-20260908 (choose a unique suffix if already used). Never switch the original checkout. Commit logical fixes in that worktree only, imperative messages matching "Restore SVG safety validation". No merge, push, or PR. An executor with multiple workers must assign exclusive file ownership.
 
 ## Commands
 Run inside the isolated worktree:
@@ -43,7 +43,7 @@ Run inside the isolated worktree:
 - `npm run check`: syntax checks plus all tests pass. Baseline has 25 tests; an initial local run had two connection-refused failures but rerun passed 25/25. Capture subprocess diagnostics for recurrence; do not weaken tests.
 - `npm run build`: exit 0; rebuild bundled runtime in disposable worktree at integration.
 - `git diff --check`: exit 0.
-- `git diff --name-only 923c6bb`: only approved union of six plans plus generated dist/server.mjs.
+- `git diff --name-only v0.13.0`: only approved union of six plans plus generated dist/server.mjs.
 
 ## Steps
 1. Read target functions and existing tests; verify drift and install dependencies. Run `npm run check`; expect baseline pass or diagnose the documented transient setup failure before implementation.

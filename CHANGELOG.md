@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.0 — 2026-12-18
+
+**Build editable design systems from the local bridge.** Create variables with modes and aliases (`figma_create_variables`), bind them to layers, and create reusable text, paint and effect styles. Convert frames or groups with `figma_create_components`, build sets with `figma_combine_as_variants`, and expose editable text, visibility and swap controls with `figma_component_properties`. Place a linked instance with `figma_create_component_instance` and override its exposed properties with `figma_set_instance_properties`. This release also adds guarded layer renaming and finer auto-layout controls.
+
+**Update existing tokens in place.** Check local IDs and exact collection, variable and mode names with `figma_list_design_system_assets`. Inspect values by mode ID with `figma_list_page_tokens`. When the collection name, variable name and type match, `figma_create_variables` keeps the variable ID and changes only the mode values or same-type aliases you supply. Omitted modes keep their values. A typo in a collection, variable or declared mode name can create a new entry.
+
+**Turn existing artwork into variants.** Use `figma_import_svg_files` to import approved local SVGs as editable vectors. For example, import four light/dark logo files, name the resulting components `Theme=Light, Mark=Wordmark`, `Theme=Light, Mark=Icon`, and their dark equivalents, then combine them into one Logo set. Place an instance with `variantProperties: {"Theme":"Dark","Mark":"Icon"}` to check the result.
+
+**Group the steps you need.** `figma_run_batch` runs up to 12 supported actions in the order you supply. After confirming the connection and page with `figma_bridge_status`, refer to a node created earlier with `{"from":"convert","index":0}`. Conversion, combination and instance placement can run in one call after the SVG import. A batch stops at the first failure. Completed edits remain and the failed step may have changed the page. Check the reported IDs and inspect the page before retrying.
+
+**Updated workflow skill.** The shared skill now walks through building and verifying real component instances, using guarded renames and ordered batches, and inspecting partial results before retrying. See the [tool reference](docs/reference.md) for supported actions and a full example. Restart the MCP and reopen the Figma development plugin after updating.
+
 ## 0.14.3 — 2026-11-11
 
 - The shared workflow skill can build in small batches with native Figma tools when composition tools aren’t exposed. It records node IDs, verifies placement and layout, and checks uncertain writes before retrying.

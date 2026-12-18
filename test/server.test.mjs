@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -210,7 +211,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     commentsApi.once("error", reject);
     commentsApi.listen(commentsPort, "127.0.0.1", resolve);
   });
-  const child = spawn(process.execPath, [new URL("../server.mjs", import.meta.url).pathname], {
+  const child = spawn(process.execPath, [new URL(process.env.FIGMA_TEST_BUNDLED === "1" ? "../dist/server.mjs" : "../server.mjs", import.meta.url).pathname], {
     cwd: new URL("../..", import.meta.url).pathname,
     env: {
       ...process.env,
@@ -249,7 +250,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     capabilities: {},
     clientInfo: { name: "figma-bridge-test", version: "1.0.0" },
   });
-  assert.equal(initialized.serverInfo.version, "0.14.3");
+  assert.equal(initialized.serverInfo.version, "1.0.0");
   assert.match(initialized.instructions, /figma_prepare_review/);
   assert.match(initialized.instructions, /figma_apply_copy_updates/);
   rpc.notify("notifications/initialized");
@@ -262,7 +263,11 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     "figma_get_user_preferences", "figma_set_user_preference", "figma_delete_user_preference", "figma_revert_user_preferences", "figma_resolve_design_choice",
     "figma_list_design_system_assets", "figma_create_component_instance", "figma_apply_design_style",
     "figma_comment_status", "figma_list_comments", "figma_post_comment", "figma_delete_comment",
-    "figma_set_text_case", "figma_inspect_canvas_layout", "figma_create_section",
+    "figma_set_text_case", "figma_inspect_canvas_layout", "figma_create_section", "figma_rename_nodes",
+    "figma_create_variables", "figma_bind_variables", "figma_create_text_styles", "figma_create_effect_styles", "figma_create_paint_styles", "figma_apply_styles",
+    "figma_create_components", "figma_set_description", "figma_combine_as_variants", "figma_component_properties", "figma_create_page", "figma_set_layout",
+    "figma_import_svg", "figma_import_svg_files",
+    "figma_set_instance_properties", "figma_unbind_variables", "figma_get_component_keys", "figma_duplicate_node", "figma_query_page_nodes",
   ]) {
     assert.ok(toolNames.has(name), `${name} should be advertised`);
   }
@@ -305,30 +310,30 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   const savedPreference = toolJson(await rpc.request("tools/call", {
     name: "figma_set_user_preference",
     arguments: {
-      confirmed: true, expectedRevision: 0, designSystem: "Example A", category: "component",
-      rule: "Prefer the compact summary card in reports.", scope: { documentType: "brochure" },
-      asset: { role: "summary card", componentKey: "example-a-compact-card", componentName: "Compact card" },
+      confirmed: true, expectedRevision: 0, designSystem: "Demo A", category: "component",
+      rule: "Use the compact card for sample summaries.", scope: { documentType: "sample" },
+      asset: { role: "summary card", componentKey: "demo-a-compact-card", componentName: "Compact card" },
     },
   }));
   assert.equal(savedPreference.revision, 1);
   const stalePreferenceWrite = await rpc.request("tools/call", {
     name: "figma_set_user_preference",
-    arguments: { confirmed: true, expectedRevision: 0, designSystem: "Example B", category: "general", rule: "This stale write must not land." },
+    arguments: { confirmed: true, expectedRevision: 0, designSystem: "Demo B", category: "general", rule: "This stale write must not land." },
   });
   assert.equal(stalePreferenceWrite.isError, true);
   assert.match(stalePreferenceWrite.content[0].text, /revision changed/i);
   const resolvedChoice = toolJson(await rpc.request("tools/call", {
     name: "figma_resolve_design_choice",
     arguments: {
-      intent: "summary card", documentType: "brochure",
+      intent: "summary card", documentType: "sample",
       candidates: [
-        { candidateId: "example-a", designSystem: "Example A", assetType: "component", name: "Compact card", role: "summary card", key: "example-a-compact-card" },
-        { candidateId: "example-b", designSystem: "Example B", assetType: "component", name: "Summary card", role: "summary card", key: "example-b-summary-card" },
+        { candidateId: "demo-a", designSystem: "Demo A", assetType: "component", name: "Compact card", role: "summary card", key: "demo-a-compact-card" },
+        { candidateId: "demo-b", designSystem: "Demo B", assetType: "component", name: "Summary card", role: "summary card", key: "demo-b-summary-card" },
       ],
     },
   }));
   assert.equal(resolvedChoice.resolved, true);
-  assert.equal(resolvedChoice.selected.candidateId, "example-a");
+  assert.equal(resolvedChoice.selected.candidateId, "demo-a");
   const tiedChoice = toolJson(await rpc.request("tools/call", {
     name: "figma_resolve_design_choice",
     arguments: {
@@ -352,7 +357,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   const connected = await postJson(`${baseUrl}/v1/connect`, {
     sessionId,
     clientId: "test-client",
-    info: { pluginVersion: "test", capabilities: ["composition-image-audit-v2"], editorType: "figma", pageId: "0:1", pageName: "Campaign", selectionCount: 0 },
+    info: { pluginVersion: "test", capabilities: ["composition-image-audit-v2", "design-system-v1", "ordered-batch-v1"], editorType: "figma", pageId: "0:1", pageName: "Campaign", selectionCount: 0 },
   });
   assert.equal(connected.status, 200);
   const status = toolJson(await rpc.request("tools/call", { name: "figma_bridge_status", arguments: {} }));
@@ -360,7 +365,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   assert.equal(status.plugin.pageName, "Campaign");
   assert.equal(status.mcpProcess.role, "owner");
 
-  const proxyChild = spawn(process.execPath, [new URL("../server.mjs", import.meta.url).pathname], {
+  const proxyChild = spawn(process.execPath, [new URL(process.env.FIGMA_TEST_BUNDLED === "1" ? "../dist/server.mjs" : "../server.mjs", import.meta.url).pathname], {
     cwd: new URL("../..", import.meta.url).pathname,
     env: { ...process.env, FIGMA_BRIDGE_PORT: String(port), FIGMA_EXPORT_DIR: exportDirectory, FIGMA_PREFERENCES_DIR: preferencesDirectory },
     stdio: ["pipe", "pipe", "pipe"],
@@ -384,7 +389,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     capabilities: {},
     clientInfo: { name: "figma-bridge-proxy-test", version: "1.0.0" },
   });
-  assert.equal(proxyInitialized.serverInfo.version, "0.14.3");
+  assert.equal(proxyInitialized.serverInfo.version, "1.0.0");
   proxyRpc.notify("notifications/initialized");
   const proxyStatus = toolJson(await proxyRpc.request("tools/call", { name: "figma_bridge_status", arguments: {} }));
   assert.equal(proxyStatus.connected, true);
@@ -403,6 +408,84 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
       assert.equal(posted.status, 204);
       return command;
     }
+  }
+
+  const batch = {
+    contextId: proxyStatus.plugin.batchContextId,
+    pageId: "0:1",
+    steps: [
+      { id: "frame", action: "createFrame", input: { name: "Button" } },
+      { id: "convert", action: "createComponents", input: { nodeIds: [{ from: "frame" }] } },
+      { id: "place", action: "createComponentInstance", input: { componentId: { from: "convert", index: 0 }, y: 144 } },
+    ],
+  };
+  assert.match(batch.contextId, /^[\da-f-]{36}$/);
+  assert.notEqual(batch.contextId, sessionId);
+  assert.ok((await rpc.request("tools/list", {})).tools.some(tool => tool.name === "figma_run_batch"));
+  const orderedWorker = serveOne("runBatch", (command) => {
+    assert.equal(command.input.contextId, undefined);
+    assert.equal(command.input.pageId, "0:1");
+    assert.equal(command.input.steps[0].input.width, 320);
+    assert.deepEqual(command.input.steps[1].input.nodeIds, [{ from: "frame", index: 0 }]);
+    return { ok: true, pageId: "0:1", completed: batch.steps.map((step, index) => ({
+      id: step.id, action: step.action, createdNodeIds: [`1:${index + 1}`], mutatedNodeIds: [],
+    })), unattempted: [] };
+  });
+  const grouped = toolJson(await proxyRpc.request("tools/call", { name: "figma_run_batch", arguments: batch }));
+  await orderedWorker;
+  assert.deepEqual(grouped.completed.map(step => step.id), ["frame", "convert", "place"]);
+  const partial = {
+    ok: false, pageId: batch.pageId, completed: grouped.completed.slice(0, 1),
+    failed: { id: "convert", action: "createComponents", mayHaveChangedCanvas: true, error: "Conversion interrupted", uncertainNodeIds: ["1:1"] },
+    unattempted: [{ id: "place", action: "createComponentInstance" }],
+  };
+  const partialWorker = serveOne("runBatch", () => partial);
+  const interrupted = await proxyRpc.request("tools/call", { name: "figma_run_batch", arguments: batch });
+  await partialWorker;
+  assert.equal(interrupted.isError, true);
+  assert.deepEqual(JSON.parse(interrupted.content[0].text), partial);
+  for (const inconsistent of [
+    { ...grouped, pageId: "anotherPage" },
+    { ...grouped, completed: grouped.completed.slice(0, 1) },
+    { ...grouped, completed: [...grouped.completed].reverse() },
+    { ...grouped, completed: grouped.completed.map((step) => ({ ...step, createdNodeIds: [] })) },
+    { ...partial, unattempted: [] },
+    { ...partial, failed: { ...partial.failed, id: "place" } },
+  ]) {
+    const worker = serveOne("runBatch", () => inconsistent);
+    const reply = await proxyRpc.request("tools/call", { name: "figma_run_batch", arguments: batch });
+    await worker;
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /outcome is unknown.*0:1/i);
+  }
+  const layout = { id: "layout", action: "setLayout", input: { nodeId: "1:1", direction: "horizontal" } };
+  for (const invalid of [
+    { ...batch, contextId: randomUUID() },
+    { ...batch, pageId: "anotherPage" },
+    { ...batch, steps: [batch.steps[1], batch.steps[0]] },
+    { ...batch, steps: [batch.steps[0], batch.steps[0]] },
+    { ...batch, steps: [batch.steps[0], { ...batch.steps[1], input: { nodeIds: [{ from: "frame", index: 1 }] } }] },
+    { ...batch, steps: [...batch.steps, { id: "bad", action: "deleteNode", input: {} }] },
+    { ...batch, steps: [{ ...batch.steps[0], input: { name: "A", width: -5 } }] },
+    { ...batch, steps: [{ ...batch.steps[0], input: { name: "A", sourceCode: "not an accepted field" } }] },
+    { ...batch, steps: [{ ...batch.steps[1], input: { nodeIds: ["1:1"], names: ["A", "B"] } }] },
+    { ...batch, steps: [batch.steps[0], { ...batch.steps[1], input: { nodeIds: [{ from: "frame" }, { from: "frame", index: 0 }] } }] },
+    { ...batch, steps: [batch.steps[0], { ...batch.steps[2], input: { componentId: { from: "frame" } } }] },
+    { ...batch, steps: [layout, { ...batch.steps[1], input: { nodeIds: [{ from: "layout" }] } }] },
+    { ...batch, steps: [{ ...batch.steps[1], input: { nodeIds: ["1:1", "1:1"] } }] },
+    { ...batch, steps: [{ ...batch.steps[0], input: { name: "A", noFill: true, fillColor: "#123456" } }] },
+    { ...batch, steps: [{ ...batch.steps[0], input: { name: "A", layout: "vertical", counterAxisAlign: "BASELINE" } }] },
+    { ...batch, steps: [{ ...layout, input: { nodeID: "1:1", itemSpacing: 8 } }] },
+    { ...batch, steps: [{ ...layout, input: { nodeId: "1:1", padding: { top: 4, botom: 8 } } }] },
+    { ...batch, steps: [{ ...layout, input: { nodeId: "1:1", wrap: false, counterAxisSpacing: 8 } }] },
+    { ...batch, steps: [{ id: "rename", action: "renameNodes", input: { renames: [{ nodeId: "1:1", name: "Updated" }] } }] },
+    { ...batch, steps: Array.from({ length: 13 }, (_, i) => ({ ...layout, id: `step${i}` })) },
+    { ...batch, steps: Array.from({ length: 3 }, (_, i) => ({ ...batch.steps[1], id: `step${i}`,
+      input: { nodeIds: Array.from({ length: 11 }, (_, j) => `${i + 1}:${j}`) } })) },
+    { ...batch, steps: [{ ...batch.steps[1], input: { nodeIds: Array.from({ length: 7 }, (_, i) => `1:${i}`), descriptions: Array(7).fill("a".repeat(10_000)) } }] },
+  ]) {
+    const result = await proxyRpc.request("tools/call", { name: "figma_run_batch", arguments: invalid });
+    assert.equal(result.isError, true);
   }
 
   const textCaseWorker = serveOne("setTextCase", (command) => {
@@ -486,6 +569,214 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   }));
   await sectionWorker;
   assert.equal(createdSection.section.type, "SECTION");
+
+  // Design-system tools: advertised schemas, validation, and forwarding to the plugin.
+  const composeSchema = JSON.stringify(listed.tools.find((tool) => tool.name === "figma_compose_frame").inputSchema);
+  for (const field of ["paddingTop", "paddingLeft", "primaryAxisSizing", "counterAxisAlign", "fillTokenId"]) assert.match(composeSchema, new RegExp(field));
+  const createFrameSchema = JSON.stringify(listed.tools.find((tool) => tool.name === "figma_create_frame").inputSchema);
+  for (const field of ["paddingBottom", "primaryAxisAlign", "counterAxisSizing"]) assert.match(createFrameSchema, new RegExp(field));
+
+  async function forwards(toolName, commandName, args, expectedInput, result) {
+    const worker = serveOne(commandName, (command) => {
+      assert.deepEqual(command.input, expectedInput);
+      return result;
+    });
+    const response = toolJson(await rpc.request("tools/call", { name: toolName, arguments: args }));
+    await worker;
+    assert.deepEqual(response, result);
+  }
+  async function rejectsInput(toolName, args, pattern) {
+    const response = await rpc.request("tools/call", { name: toolName, arguments: args });
+    assert.equal(response.isError, true, `${toolName} should reject ${JSON.stringify(args)}`);
+    if (pattern) assert.match(response.content[0].text, pattern);
+  }
+
+  const variableArgs = { collectionName: "Semantic", modes: ["Light", "Dark"], variables: [{ name: "color/action", type: "COLOR", values: { Light: "#336699", Dark: { alias: "color/base" } }, scopes: ["ALL_FILLS"] }] };
+  await forwards("figma_create_variables", "createVariables", variableArgs, variableArgs, { collection: { id: "C:1", name: "Semantic" }, variables: [{ id: "VariableID:1:1", name: "color/action" }] });
+  await rejectsInput("figma_create_variables", { ...variableArgs, variables: [{ name: "c", type: "COLOR", values: { Light: "blue" } }] }, /does not match type COLOR/);
+  await rejectsInput("figma_create_variables", { ...variableArgs, variables: [{ name: "n", type: "FLOAT", values: { Light: "12" } }] }, /does not match type FLOAT/);
+  await rejectsInput("figma_create_variables", { ...variableArgs, variables: [] });
+  await rejectsInput("figma_create_variables", { ...variableArgs, modes: ["Light", "Light"] }, /unique/);
+  await rejectsInput("figma_create_variables", { ...variableArgs, variables: [{ name: "n", type: "NUMBER", values: { Light: 1 } }] });
+  await rejectsInput("figma_create_variables", { ...variableArgs, variables: Array.from({ length: 201 }, (_, index) => ({ name: `v${index}`, type: "FLOAT", values: { Light: index } })) });
+
+  const bindArgs = { bindings: [{ nodeId: "1:1", field: "fills", variableId: "VariableID:1:1" }, { nodeId: "1:1", field: "cornerRadius", variableId: "VariableID:1:2", paintIndex: 0 }] };
+  await forwards("figma_bind_variables", "bindVariables", bindArgs, bindArgs, { mutatedNodeIds: ["1:1"], boundCount: 2 });
+  await rejectsInput("figma_bind_variables", { bindings: [{ nodeId: "1:1", field: "backgroundColor", variableId: "VariableID:1:1" }] });
+  await rejectsInput("figma_bind_variables", { bindings: [] });
+
+  const textStyleArgs = { styles: [{ name: "Heading/H1", fontFamily: "Inter", fontStyle: "Bold", fontSize: 32, lineHeight: { unit: "PERCENT", value: 120 }, letterSpacing: -0.5, textCase: "upper" }, { name: "Body", fontFamily: "Inter", fontStyle: "Regular", fontSize: 16, lineHeight: "auto" }] };
+  await forwards("figma_create_text_styles", "createTextStyles", textStyleArgs, textStyleArgs, { styles: [{ id: "S:1", name: "Heading/H1", created: true }, { id: "S:2", name: "Body", created: true }] });
+  await rejectsInput("figma_create_text_styles", { styles: [{ name: "No font", fontStyle: "Regular", fontSize: 12 }] });
+  await rejectsInput("figma_create_text_styles", { styles: [{ name: "Bad", fontFamily: "Inter", fontStyle: "Regular", fontSize: 0 }] });
+
+  const effectStyleArgs = { styles: [{ name: "Elevation/1", effects: [{ type: "DROP_SHADOW", color: "#00000040", offsetX: 0, offsetY: 2, radius: 4, spread: 1 }, { type: "LAYER_BLUR", radius: 8 }] }] };
+  await forwards("figma_create_effect_styles", "createEffectStyles", effectStyleArgs, effectStyleArgs, { styles: [{ id: "S:3", name: "Elevation/1", created: true }] });
+  await rejectsInput("figma_create_effect_styles", { styles: [{ name: "Bad", effects: [{ type: "DROP_SHADOW", radius: 4 }] }] }, /needs offsetX and offsetY/);
+  await rejectsInput("figma_create_effect_styles", { styles: [{ name: "Empty", effects: [] }] });
+
+  const paintStyleArgs = { styles: [{ name: "Brand/Primary", color: "#336699", colorVariableId: "VariableID:1:1", description: "Action colour" }] };
+  await forwards("figma_create_paint_styles", "createPaintStyles", paintStyleArgs, paintStyleArgs, { styles: [{ id: "S:4", name: "Brand/Primary", created: true }] });
+  await rejectsInput("figma_create_paint_styles", { styles: [{ name: "Bad", color: "blue" }] });
+  await rejectsInput("figma_create_paint_styles", { styles: [{ name: "Bad", color: "#FFFFFF", opacity: 2 }] });
+
+  const applyArgs = { nodeId: "1:1", textStyleId: "S:1", fillStyleId: "S:4" };
+  await forwards("figma_apply_styles", "applyStyles", applyArgs, applyArgs, { mutatedNodeIds: ["1:1"] });
+  await rejectsInput("figma_apply_styles", { nodeId: "1:1" }, /at least one style ID/);
+
+  const componentArgs = { nodeIds: ["1:1", "1:2"], names: ["flags/NZ", "flags/AU"], descriptions: ["New Zealand flag. NZ, Aotearoa", "Australia flag. AU"], descriptionMarkdowns: ["**NZ**", "**AU**"] };
+  await forwards("figma_create_components", "createComponents", componentArgs, componentArgs, { createdNodeIds: ["1:1", "1:2"] });
+  await rejectsInput("figma_create_components", { nodeIds: ["1:1", "1:2"], names: ["flags/NZ"] }, /names must have one entry per node ID/);
+  await rejectsInput("figma_create_components", { nodeIds: ["1:1"], descriptions: ["a", "b"] }, /descriptions must have one entry per node ID/);
+  await rejectsInput("figma_create_components", { nodeIds: [] });
+
+  const descriptionArgs = { items: [{ id: "1:1", description: "New Zealand flag" }, { id: "S:4", description: "Brand blue", descriptionMarkdown: "**Brand**" }, { id: "VariableID:1:1", description: "Action colour" }] };
+  await forwards("figma_set_description", "setDescription", descriptionArgs, descriptionArgs, { updatedCount: 3 });
+  await rejectsInput("figma_set_description", { items: [] });
+  await rejectsInput("figma_set_description", { items: [{ id: "1:1" }] });
+  await rejectsInput("figma_set_description", { items: Array.from({ length: 101 }, (_, index) => ({ id: `1:${index}`, description: "x" })) });
+
+  const variantArgs = { componentIds: ["1:1", "1:2"], name: "Button", layout: { columns: 2 } };
+  await forwards("figma_combine_as_variants", "combineAsVariants", variantArgs, { ...variantArgs, layout: { columns: 2, gapX: 16, gapY: 16, padding: 24 } }, { createdNodeIds: ["1:9"], propertyNames: ["Size"] });
+  await rejectsInput("figma_combine_as_variants", { componentIds: ["1:1"], name: "Button", layout: { columns: 0 } });
+  await rejectsInput("figma_combine_as_variants", { componentIds: [], name: "Button" });
+
+  const propertyArgs = { nodeId: "1:1", add: [{ name: "Label", type: "TEXT", defaultValue: "Go" }, { name: "Show icon", type: "BOOLEAN", defaultValue: true }], references: [{ layerId: "1:2", property: "characters", propertyName: "Label" }] };
+  await forwards("figma_component_properties", "componentProperties", propertyArgs, { ...propertyArgs, edit: [] }, { added: [{ name: "Label", key: "Label#1:0" }] });
+  await rejectsInput("figma_component_properties", { nodeId: "1:1" }, /Provide add, edit or references/);
+  await rejectsInput("figma_component_properties", { nodeId: "1:1", add: [{ name: "On", type: "BOOLEAN", defaultValue: "yes" }] }, /does not match type BOOLEAN/);
+  await rejectsInput("figma_component_properties", { nodeId: "1:1", references: [{ layerId: "1:2", property: "fills", propertyName: "Label" }] });
+
+  await forwards("figma_create_page", "createPage", { name: "Components" }, { name: "Components", switchTo: false }, { page: { id: "0:2", name: "Components" } });
+  await forwards("figma_create_page", "createPage", { name: "Foundations", switchTo: true }, { name: "Foundations", switchTo: true }, { page: { id: "0:3", name: "Foundations" } });
+  await rejectsInput("figma_create_page", { name: "   " });
+
+  const layoutArgs = { nodeId: "1:1", direction: "horizontal", primaryAxisSizing: "HUG", counterAxisSizing: "FIXED", primaryAxisAlign: "SPACE_BETWEEN", counterAxisAlign: "BASELINE", itemSpacing: 8, wrap: true, counterAxisSpacing: 4, padding: { top: 4, left: 8 }, strokesIncludedInLayout: true, layoutGrow: 1 };
+  await forwards("figma_set_layout", "setLayout", layoutArgs, layoutArgs, { mutatedNodeIds: ["1:1"] });
+  await rejectsInput("figma_set_layout", { nodeId: "1:1" }, /at least one layout field/);
+  await rejectsInput("figma_set_layout", { nodeId: "1:1", primaryAxisSizing: "STRETCH" });
+  await rejectsInput("figma_set_layout", { nodeId: "1:1", layoutGrow: 2 });
+
+  const frameWorker = serveOne("createFrame", (command) => {
+    assert.equal(command.input.paddingTop, 4);
+    assert.equal(command.input.padding, 8);
+    assert.equal(command.input.primaryAxisSizing, "HUG");
+    assert.equal(command.input.counterAxisAlign, "CENTER");
+    return { createdNodeIds: ["20:1"] };
+  });
+  const extraFrame = toolJson(await rpc.request("tools/call", { name: "figma_create_frame", arguments: { name: "Card", layout: "horizontal", padding: 8, paddingTop: 4, primaryAxisSizing: "HUG", counterAxisAlign: "CENTER" } }));
+  await frameWorker;
+  assert.deepEqual(extraFrame.createdNodeIds, ["20:1"]);
+  await rejectsInput("figma_create_frame", { name: "Bad", primaryAxisSizing: "STRETCH" });
+
+  // File-based SVG import: the server reads, checks and forwards the exact bytes.
+  const flagSvg = '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 60 30">\n  <defs><linearGradient id="g"><stop offset="0" stop-color="#012169"/><stop offset="1" stop-color="#C8102E"/></linearGradient><path id="star" d="M0 0h2v2z"/></defs>\n  <rect width="60" height="30" fill="url(#g)"/>\n  <use xlink:href="#star" href="#star"/>\n  <text x="1" y="9">Aotearoa ā é 🇦🇺</text>\n</svg>\n';
+  const svgPath = (name) => join(exportDirectory, name);
+  await writeFile(svgPath("nz.svg"), flagSvg);
+  await writeFile(svgPath("au.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#00008B"/></svg>');
+  await writeFile(svgPath("big.svg"), `<svg xmlns="http://www.w3.org/2000/svg"><!--${"x".repeat(2 * 1024 * 1024)}--></svg>`);
+  await writeFile(svgPath("latin1.svg"), Buffer.concat([Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><title>'), Buffer.from([0xff, 0xfe]), Buffer.from("</title></svg>")]));
+  await writeFile(svgPath("empty.svg"), "");
+  await writeFile(svgPath("not-svg.txt"), flagSvg);
+  const unsafeSvgs = {
+    "script.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', /script/],
+    "event.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><rect onclick="x()" width="1" height="1"/></svg>', /event attribute/],
+    "js-url.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect/></a></svg>', /javascript:|href/],
+    "foreign.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div/></foreignObject></svg>', /foreignObject/],
+    "image.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><image width="1" height="1"/></svg>', /<image>/],
+    "http-href.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><use href="http://example.com/a.svg#x"/></svg>', /only internal #fragment/],
+    "xlink-file.svg": ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="file:///etc/passwd"/></svg>', /only internal #fragment/],
+    "data-href.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><use href="data:image/png;base64,AAAA"/></svg>', /only internal #fragment/],
+    "url-http.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://example.com/p.svg#a)"/></svg>', /url\(\) pointing/],
+    "url-data.svg": ['<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(\'data:image/svg+xml,x\')"/></svg>', /url\(\) pointing/],
+    "entity.svg": ['<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg">&x;</svg>', /entity|svg/i],
+  };
+  for (const [file, [markup]] of Object.entries(unsafeSvgs)) await writeFile(svgPath(file), markup);
+
+  const svgFilesArgs = { files: [{ path: svgPath("nz.svg"), name: "flags/NZ", x: 10, y: 20, width: 64 }, { path: svgPath("au.svg"), parentId: "1:1", height: 32 }] };
+  const svgFilesWorker = serveOne("importSvgFiles", (command) => {
+    assert.equal(command.input.files.length, 2);
+    assert.equal(command.input.files[0].svg, flagSvg);
+    assert.equal(Buffer.from(command.input.files[0].svg, "utf8").equals(Buffer.from(flagSvg, "utf8")), true);
+    const { svg: _markup, ...placement } = command.input.files[0];
+    assert.deepEqual(placement, { name: "flags/NZ", x: 10, y: 20, width: 64 });
+    assert.equal(command.input.files[1].name, "au");
+    assert.equal(command.input.files[1].parentId, "1:1");
+    assert.equal(command.input.files[1].height, 32);
+    assert.match(command.input.files[1].svg, /^<svg /);
+    return { createdNodeIds: ["30:1", "30:2"], importedCount: 2, files: [{ name: "flags/NZ", createdNodeIds: ["30:1"] }, { name: "au", createdNodeIds: ["30:2"] }] };
+  });
+  const importedFiles = toolJson(await rpc.request("tools/call", { name: "figma_import_svg_files", arguments: svgFilesArgs }));
+  await svgFilesWorker;
+  assert.deepEqual(importedFiles.files.map((file) => file.createdNodeIds[0]), ["30:1", "30:2"]);
+
+  const svgPathWorker = serveOne("importSvg", (command) => {
+    assert.equal(command.input.svg, flagSvg);
+    assert.equal(command.input.path, undefined);
+    assert.equal(command.input.name, "NZ flag");
+    return { createdNodeIds: ["31:1"] };
+  });
+  const importedPath = toolJson(await rpc.request("tools/call", { name: "figma_import_svg", arguments: { name: "NZ flag", path: svgPath("nz.svg") } }));
+  await svgPathWorker;
+  assert.deepEqual(importedPath.createdNodeIds, ["31:1"]);
+
+  await rejectsInput("figma_import_svg", { name: "Both", path: svgPath("nz.svg"), svg: flagSvg }, /exactly one of svg or path/);
+  await rejectsInput("figma_import_svg", { name: "Neither" }, /exactly one of svg or path/);
+  const rejectedReads = [
+    [{ path: "relative/nz.svg" }, /must be absolute/],
+    [{ path: svgPath("not-svg.txt") }, /must end in \.svg/],
+    [{ path: svgPath("missing.svg") }, /ENOENT|no such file/i],
+    [{ path: exportDirectory + "/" }, /must end in \.svg/],
+    [{ path: svgPath("big.svg") }, /at most 2 MB/],
+    [{ path: svgPath("latin1.svg") }, /not valid UTF-8/],
+    [{ path: svgPath("empty.svg") }, /is empty/],
+    ...Object.entries(unsafeSvgs).map(([file, [, pattern]]) => [{ path: svgPath(file) }, pattern]),
+  ];
+  for (const [file, pattern] of rejectedReads) {
+    await rejectsInput("figma_import_svg", { name: "Rejected", ...file }, pattern);
+    // All-or-nothing: one bad file beside a good one rejects the whole batch before the plugin is contacted.
+    await rejectsInput("figma_import_svg_files", { files: [{ path: svgPath("nz.svg") }, file] }, /No SVG files were imported/);
+  }
+  await rejectsInput("figma_import_svg_files", { files: [] });
+  await rejectsInput("figma_import_svg_files", { files: Array.from({ length: 101 }, () => ({ path: svgPath("nz.svg") })) });
+  await rejectsInput("figma_import_svg_files", { files: [{ path: svgPath("nz.svg"), width: 0 }] });
+
+  // Follow-up tools: variant instances, instance properties, unbinding, keys, duplicate placement, no-fill shapes.
+  const instanceArgs = { componentId: "20:0", variantProperties: { size: "md", state: "default" }, parentId: "1:1", name: "Primary button" };
+  const instanceWorker = serveOne("createComponentInstance", (command) => {
+    assert.deepEqual(command.input, { ...instanceArgs, x: 0, y: 0 });
+    return { createdNodeIds: ["21:1"], instanceId: "21:1", componentProperties: { "Label#1:0": { type: "TEXT", value: "Go" } }, exposedPropertyKeys: ["Label#1:0"] };
+  });
+  const instanceResult = toolJson(await rpc.request("tools/call", { name: "figma_create_component_instance", arguments: instanceArgs }));
+  await instanceWorker;
+  assert.equal(instanceResult.instanceId, "21:1");
+  await rejectsInput("figma_create_component_instance", { componentId: "20:0", componentKey: "k" }, /exactly one of componentId or componentKey/);
+  await rejectsInput("figma_create_component_instance", { componentId: "20:0", variantProperties: { size: 3 } });
+
+  const instancePropertyArgs = { items: [{ nodeId: "21:1", properties: { Label: "Continue", "Show icon": false, size: "sm", Icon: "20:50" } }] };
+  await forwards("figma_set_instance_properties", "setInstanceProperties", instancePropertyArgs, instancePropertyArgs, { updatedCount: 1, mutatedNodeIds: ["21:1"] });
+  await rejectsInput("figma_set_instance_properties", { items: [] });
+  await rejectsInput("figma_set_instance_properties", { items: [{ nodeId: "21:1", properties: {} }] }, /at least one property/);
+  await rejectsInput("figma_set_instance_properties", { items: [{ nodeId: "21:1", properties: { Label: 5 } }] });
+  await rejectsInput("figma_set_instance_properties", { items: Array.from({ length: 101 }, (_, index) => ({ nodeId: `1:${index}`, properties: { Label: "x" } })) });
+
+  const unbindArgs = { bindings: [{ nodeId: "1:1", field: "fills", paintIndex: 0 }, { nodeId: "1:1", field: "cornerRadius" }] };
+  await forwards("figma_unbind_variables", "unbindVariables", unbindArgs, unbindArgs, { unboundCount: 2 });
+  await rejectsInput("figma_unbind_variables", { bindings: [{ nodeId: "1:1", field: "backgroundColor" }] });
+  await rejectsInput("figma_unbind_variables", { bindings: [] });
+
+  await forwards("figma_get_component_keys", "getComponentKeys", { ids: ["20:0", "60:1"], namePrefix: "flags/" }, { ids: ["20:0", "60:1"], namePrefix: "flags/", limit: 100 }, { count: 2, components: [] });
+  await forwards("figma_get_component_keys", "getComponentKeys", { namePrefix: "flags/", limit: 5 }, { namePrefix: "flags/", limit: 5 }, { count: 0, components: [] });
+  await rejectsInput("figma_get_component_keys", {}, /Provide ids or namePrefix/);
+  await rejectsInput("figma_get_component_keys", { ids: Array.from({ length: 101 }, (_, index) => `1:${index}`) });
+
+  const duplicateArgs = { nodeId: "1:1", name: "Flag 2", parentId: "40:1", x: 4, y: 8 };
+  await forwards("figma_duplicate_node", "duplicateNode", duplicateArgs, { ...duplicateArgs, offsetX: 16, offsetY: 16 }, { createdNodeIds: ["40:5"] });
+  await forwards("figma_duplicate_node", "duplicateNode", { nodeId: "1:1" }, { nodeId: "1:1", offsetX: 16, offsetY: 16 }, { createdNodeIds: ["40:6"] });
+
+  await forwards("figma_create_ellipse", "createEllipse", { name: "Ring", width: 10, height: 10, strokeColor: "#112233", noFill: true }, { name: "Ring", width: 10, height: 10, x: 0, y: 0, strokeColor: "#112233", noFill: true }, { createdNodeIds: ["30:1"] });
+  await forwards("figma_create_rectangle", "createRectangle", { name: "Ghost", width: 10, height: 10, fillOpacity: 0 }, { name: "Ghost", width: 10, height: 10, x: 0, y: 0, fillOpacity: 0 }, { createdNodeIds: ["30:2"] });
+  await forwards("figma_query_page_nodes", "queryPageNodes", { selector: "FRAME > TEXT[name*=Title]" }, { selector: "FRAME > TEXT[name*=Title]", limit: 250, includeHierarchy: false, maxDepth: 4 }, { count: 0, nodes: [] });
 
   const commandNames = [];
   const fakePlugin = (async () => {
@@ -740,7 +1031,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
 // Execute the actual transport handlers with controlled timers and no listening socket.
 async function commandHarness() {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
-  const session = { sessionId: "test", info: { capabilities: ["composition-image-audit-v2"] }, queue: [], pending: new Map(), poll: null };
+  const session = { sessionId: "test", info: { capabilities: ["composition-image-audit-v2", "design-system-v1", "ordered-batch-v1"] }, queue: [], pending: new Map(), poll: null };
   const timers = new Map();
   let nextId = 0;
   let handler;
@@ -755,6 +1046,7 @@ async function commandHarness() {
     operationRetentionMs: 60 * 60_000,
     operationHardTimeoutMs: 30 * 60_000,
     activeSessions: () => [session],
+    batchInputSchema: { parse: (input) => input }, // Full schema is exercised through the SDK above.
     getSession: () => session,
     updateSession() {},
     cleanString: (value, maxLength = 200) => typeof value === "string" ? value.trim().slice(0, maxLength) : undefined,
@@ -775,7 +1067,7 @@ async function commandHarness() {
   );
   return {
     session,
-    send: () => sandbox.sendLocalCommand("mutate", {}, 1_000),
+    send: (name = "mutate", input = {}) => sandbox.sendLocalCommand(name, input, 1_000),
     sendTracked: (options = {}) => sandbox.sendTrackedLocalCommand("composeFrame", { elements: [{}] }, { timeoutMs: 1_000, ...options }),
     operationStatus: (operationId) => sandbox.operationSnapshot(sandbox.getOperation(operationId), true),
     replaceSession: () => sandbox.rejectSession(session, "Session replaced.", 409, true),
@@ -797,6 +1089,20 @@ async function commandHarness() {
     },
   };
 }
+
+test("session replacement distinguishes queued and dispatched batch outcomes", async () => {
+  for (const dispatched of [false, true]) {
+    const harness = await commandHarness();
+    harness.session.batchContextId = "context";
+    harness.session.info.pageId = "0:1";
+    const pending = harness.send("runBatch", { contextId: "context", pageId: "0:1", steps: [] });
+    if (dispatched) await harness.request("GET", "/v1/poll?sessionId=test");
+    const rejected = assert.rejects(pending, dispatched ? /outcome is unknown.*0:1/ : /batch was not dispatched/);
+    harness.replaceSession();
+    await rejected;
+    assert.equal(harness.session.queue.length, 0);
+  }
+});
 
 test("queued timeout removes the command before polling resumes", async () => {
   const harness = await commandHarness();
@@ -917,7 +1223,7 @@ test("a proxy refuses an old owner before sending a tracked command", async () =
       },
     };
     vm.createContext(sandbox);
-    vm.runInContext(source.slice(source.indexOf("async function sendTrackedCommand("), source.indexOf("function output(")), sandbox);
+    vm.runInContext(source.slice(source.indexOf("function needsDesignSystemTools("), source.indexOf("function sendLocalCommand(")) + source.slice(source.indexOf("async function sendTrackedCommand("), source.indexOf("function output(")), sandbox);
     if (!compatible) {
       await assert.rejects(sandbox.sendTrackedCommand("composeFrame", {}, { operationId: "same-id", waitForCompletion: false }), /restart.*updated build.*no command was sent/i);
       await assert.rejects(sandbox.operationStatusForMcp("same-id", true), /restart/i);
@@ -951,7 +1257,7 @@ test("a lost owner reply retains the recovery ID and retry does not enqueue a du
       },
     };
     vm.createContext(sandbox);
-    vm.runInContext(source.slice(source.indexOf("async function sendTrackedCommand("), source.indexOf("function output(")), sandbox);
+    vm.runInContext(source.slice(source.indexOf("function needsDesignSystemTools("), source.indexOf("function sendLocalCommand(")) + source.slice(source.indexOf("async function sendTrackedCommand("), source.indexOf("function output(")), sandbox);
     let recoveryId;
     await assert.rejects(sandbox.sendTrackedCommand("composeFrame", { elements: [{}] }, { waitForCompletion }), (error) => {
       assert.equal(error.message, "Owner response lost");
@@ -1001,4 +1307,92 @@ test("composition completion requires consistent image audit evidence", async ()
   assert.throws(() => sandbox.requireCompositionResult({ ...base, imageAudit }, 1, 1), /image audit evidence/);
   assert.throws(() => sandbox.requireCompositionResult({ ...base, verificationComplete: false, imageAudit, archived: {} }, 1, 1), /image audit evidence/);
   assert.equal(sandbox.requireCompositionResult({ ...base, verificationComplete: false, imageAudit }, 1, 1).verificationComplete, false);
+});
+
+test("SVG file reader returns exact bytes and enforces path, size, encoding and safety rules", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "figma-local-bridge-svg-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const sandbox = { isAbsolute: (path) => path.startsWith("/"), stat: (await import("node:fs/promises")).stat, readFile, TextDecoder, Error };
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(source.indexOf("const maxSvgFileBytes"), source.indexOf("function failure(")), sandbox);
+
+  // Byte-for-byte: CRLF, non-ASCII, internal references and trailing whitespace all survive.
+  const exact = '<?xml version="1.0" encoding="UTF-8"?>\r\n<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 8 4">\r\n  <defs><clipPath id="c"><rect width="8" height="4"/></clipPath><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs>\r\n  <g clip-path="url(#c)"><rect fill="url(\'#g\')" width="8" height="4"/><use xlink:href="#c"/></g>\r\n  <!-- Māori 🇳🇿 -->\r\n</svg>\r\n\r\n';
+  const exactPath = join(directory, "nz.svg");
+  await writeFile(exactPath, exact);
+  const read = await sandbox.readSvgFile(exactPath);
+  assert.equal(read.svg, exact);
+  assert.equal(Buffer.from(read.svg, "utf8").equals(await readFile(exactPath)), true);
+  assert.equal(read.bytes, Buffer.byteLength(exact));
+  await writeFile(join(directory, "bom.svg"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(exact)]));
+  assert.equal((await sandbox.readSvgFile(join(directory, "bom.svg"))).svg, exact, "a UTF-8 byte-order mark is dropped, nothing else changes");
+  assert.equal(sandbox.svgFileStem("/a/b/flags.NZ.SVG"), "flags.NZ");
+
+  const largeOk = `<svg xmlns="http://www.w3.org/2000/svg"><!--${"x".repeat(2 * 1024 * 1024 - 80)}--></svg>`;
+  await writeFile(join(directory, "limit.svg"), largeOk);
+  assert.equal((await sandbox.readSvgFile(join(directory, "limit.svg"))).bytes, Buffer.byteLength(largeOk));
+  await writeFile(join(directory, "big.svg"), `<svg xmlns="http://www.w3.org/2000/svg"><!--${"x".repeat(2 * 1024 * 1024)}--></svg>`);
+  await writeFile(join(directory, "bad-utf8.svg"), Buffer.concat([Buffer.from("<svg><title>"), Buffer.from([0xff, 0xfe]), Buffer.from("</title></svg>")]));
+  await writeFile(join(directory, "empty.svg"), "");
+  await writeFile(join(directory, "notes.txt"), exact);
+  await writeFile(join(directory, "not-svg.svg"), "<html><body>hi</body></html>");
+
+  await assert.rejects(sandbox.readSvgFile("relative/nz.svg"), /must be absolute/);
+  await assert.rejects(sandbox.readSvgFile(join(directory, "notes.txt")), /must end in \.svg/);
+  await assert.rejects(sandbox.readSvgFile(join(directory, "missing.svg")), /ENOENT/);
+  await assert.rejects(sandbox.readSvgFile(directory + "/sub.svg/"), /must end in \.svg/);
+  await assert.rejects(sandbox.readSvgFile(join(directory, "big.svg")), /at most 2 MB/);
+  await assert.rejects(sandbox.readSvgFile(join(directory, "bad-utf8.svg")), /not valid UTF-8/);
+  await assert.rejects(sandbox.readSvgFile(join(directory, "empty.svg")), /is empty/);
+  await assert.rejects(sandbox.readSvgFile(join(directory, "not-svg.svg")), /must contain an <svg> document/);
+
+  const wrap = (inner) => `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">${inner}</svg>`;
+  const unsafe = [
+    ["<script>alert(1)</script>", /script/],
+    ["<SCRIPT >x</SCRIPT>", /script/],
+    ['<rect onclick="x()"/>', /event attribute/],
+    ['<rect onload = "x()"/>', /event attribute/],
+    ['<a href="javascript:alert(1)"/>', /javascript:/],
+    ['<a xlink:href="JavaScript:alert(1)"/>', /javascript:/],
+    ["<foreignObject><div/></foreignObject>", /foreignObject/],
+    ['<image href="#x"/>', /<image>/],
+    ["<iframe/>", /iframe/],
+    ['<use href="http://example.com/a.svg#x"/>', /only internal #fragment/],
+    ['<use href="https://example.com/a.svg#x"/>', /only internal #fragment/],
+    ['<use xlink:href="file:///etc/passwd"/>', /only internal #fragment/],
+    ['<use xlink:href="data:image/svg+xml;base64,AAAA"/>', /only internal #fragment/],
+    ['<use href="a.svg#x"/>', /only internal #fragment/],
+    ['<rect fill="url(http://example.com/p.svg#a)"/>', /url\(\) pointing/],
+    ['<rect fill="url(\'https://example.com/p.svg#a\')"/>', /url\(\) pointing/],
+    ['<rect style="fill:url(data:image/png;base64,AAAA)"/>', /url\(\) pointing/],
+    ['<rect style="fill:url(file:///x.svg#a)"/>', /url\(\) pointing/],
+    ["<style>@import url(#a);</style>", /@import/],
+  ];
+  for (const [inner, pattern] of unsafe) {
+    const path = join(directory, "unsafe.svg");
+    await writeFile(path, wrap(inner));
+    await assert.rejects(sandbox.readSvgFile(path), pattern, inner);
+  }
+  await writeFile(join(directory, "entity.svg"), '<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg">&x;</svg>');
+  await assert.rejects(sandbox.readSvgFile(join(directory, "entity.svg")), /svg/i);
+  const safe = [
+    '<rect fill="url(#a)"/>', '<use href="#a"/>', '<use xlink:href=" #a "/>', '<rect style="fill:url( \'#a\' )"/>',
+    '<text font-size="4" x="0">on a roll x=1 and a font</text>',
+  ];
+  for (const inner of safe) {
+    const path = join(directory, "safe.svg");
+    await writeFile(path, wrap(inner));
+    assert.equal((await sandbox.readSvgFile(path)).svg, wrap(inner), inner);
+  }
+});
+
+test("an older connected plugin cannot silently ignore new property or placement arguments", async () => {
+  const h = await commandHarness();
+  h.session.info = { capabilities: ["composition-image-audit-v2"] };
+  for (const [name,input] of [["createComponentInstance",{variantProperties:{Size:"large"}}],["duplicateNode",{x:25}],["queryPageNodes",{selector:"TEXT"}],["createVariables",{}],["createFrame",{paddingBottom:8}]]) {
+    assert.throws(() => h.send(name,input), /Reopen Local MCP Bridge.*no command was sent/);
+  }
+  assert.equal(h.session.queue.length, 0);
+  assert.equal(h.session.pending.size, 0);
 });

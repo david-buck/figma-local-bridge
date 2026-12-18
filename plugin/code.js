@@ -2,15 +2,18 @@ figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });
 
 let bridgeGeneration = 0;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "0.14.3";
+const pluginVersion = "1.0.0";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const mutatingCommands = new Set([
-  "moveResizeReparent", "updateText", "setTextCase", "deleteNode", "duplicateNode",
+  "moveResizeReparent", "renameNodes", "updateText", "setTextCase", "deleteNode", "duplicateNode",
   "createSection", "createFrame", "createText", "createRectangle", "createEllipse",
   "importSvg", "styleNode", "createColorTokens", "setAutoLayout",
   "applyCopyUpdates", "setTextFrame", "splitTextBlock",
   "archiveNodes", "composeFrame", "copyStyleFromNode", "copyImageFill", "placeLocalImage",
   "createComponentInstance", "applyDesignStyle",
+  "createVariables", "bindVariables", "createTextStyles", "createEffectStyles", "createPaintStyles", "applyStyles",
+  "createComponents", "combineAsVariants", "componentProperties", "createPage", "setLayout", "setDescription", "importSvgFiles",
+  "setInstanceProperties", "unbindVariables", "runBatch",
 ]);
 
 function bridgeStatus(message, kind = "") {
@@ -69,7 +72,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "ordered-batch-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -127,11 +130,28 @@ async function executeWithHeartbeat(sessionId, command) {
         if (isReplacementError(error)) throw error;
       }
     };
-    const result = await execute(command.name, command.input, reportProgress);
+    const result = command.name === "runBatch"
+      ? await runBatch(command.input, async () => {
+          // Only one plugin owns the queue. Verify it still owns this session before each action.
+          await postHeartbeat(sessionId);
+          if (isReplacementError(heartbeatError)) throw heartbeatError;
+        })
+      : await execute(command.name, command.input, reportProgress);
     if (isReplacementError(heartbeatError)) throw heartbeatError;
     return result;
   } finally {
     clearInterval(timer);
+  }
+}
+
+function commitCommandUndo(name, result) {
+  if (!mutatingCommands.has(name)) return;
+  try {
+    figma.commitUndo();
+  } catch (error) {
+    if (name !== "runBatch") throw error;
+    // The native actions have already run. Preserve their IDs and original status.
+    result.undoWarning = `Figma could not confirm the undo boundary: ${errorMessage(error)}. Inspect page ${result.pageId} before repeating any edits.`;
   }
 }
 
@@ -155,7 +175,7 @@ async function startBridge() {
         bridgeActivity(message.command, "start");
         try {
           result = await executeWithHeartbeat(sessionId, message.command);
-          if (mutatingCommands.has(message.command.name)) figma.commitUndo();
+          commitCommandUndo(message.command.name, result);
         } catch (error) {
           if (isReplacementError(error)) throw error;
           await bridgeRequest("/v1/result", {
@@ -171,7 +191,7 @@ async function startBridge() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ sessionId, id: message.command.id, ok: true, result, info: bridgeContext() }),
         });
-        bridgeActivity(message.command, "finish", true);
+        bridgeActivity(message.command, "finish", result?.ok !== false, result?.failed?.error);
       }
     } catch (error) {
       if (generation !== bridgeGeneration) return;
@@ -237,10 +257,71 @@ function nodePath(node) {
   return path;
 }
 
+// Minimal selector support: TYPE, *, [name=..] [name*=..] [name^=..] [name$=..] [type=..] [visible=..], with the descendant (space) and child (>) combinators.
+function parseSelector(selector) {
+  // Consume every character. A malformed condition must never widen the query.
+  const tokens = selector.trim().match(/>|(?:\[[^\]]*\]|[^\s>\[])+/g) ?? [];
+  if (tokens.join("").replace(/\s/g, "") !== selector.replace(/\s/g, "")) throw new Error("Unsupported selector syntax.");
+  const parts = [];
+  let combinator = " ";
+  for (const token of tokens) {
+    if (token === ">") {
+      if (!parts.length || combinator === ">") throw new Error("Unsupported selector combinator.");
+      combinator = ">";
+      continue;
+    }
+    const match = /^([A-Za-z_][A-Za-z_0-9]*|\*|)((?:\[[^\]]*\])*)$/.exec(token);
+    if (!match || (!match[1] && !match[2])) throw new Error(`Unsupported selector "${token}". Supported: TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], combined with a space or >.`);
+    const attributes = [];
+    for (const [clause] of match[2].matchAll(/\[[^\]]*\]/g)) {
+      const attribute = /^\[\s*(\w+)\s*(\*=|\^=|\$=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s'"\[\]=][^'"\[\]]*?))\s*\]$/.exec(clause);
+      if (!attribute) throw new Error(`Unsupported selector "${clause}".`);
+      const [, name, operator, quoted, singleQuoted, bare] = attribute;
+      const value = quoted ?? singleQuoted ?? bare;
+      if (!["name", "type", "visible"].includes(name)) throw new Error(`Unsupported selector attribute "${name}".`);
+      if ((name !== "name" && operator !== "=") || (name === "visible" && !["true", "false"].includes(value))) throw new Error(`Unsupported selector "${clause}".`);
+      attributes.push({ name, operator, value });
+    }
+    parts.push({ combinator, type: match[1] && match[1] !== "*" ? match[1].toUpperCase() : null, attributes });
+    combinator = " ";
+  }
+  if (parts.length === 0) throw new Error("The selector is empty.");
+  if (combinator === ">") throw new Error("Unsupported selector ending in >.");
+  return parts;
+}
+
+function selectorMatchesNode(node, part) {
+  if (part.type && node.type !== part.type) return false;
+  return part.attributes.every(({ name, operator, value }) => {
+    const actual = String(name === "visible" ? node.visible !== false : node[name]);
+    if (operator === "=") return actual === value;
+    if (operator === "*=") return actual.includes(value);
+    if (operator === "^=") return actual.startsWith(value);
+    return actual.endsWith(value);
+  });
+}
+
+function selectorMatches(node, parts, index = parts.length - 1) {
+  if (!selectorMatchesNode(node, parts[index])) return false;
+  if (index === 0) return true;
+  const combinator = parts[index].combinator;
+  for (let ancestor = node.parent; ancestor && ancestor.type !== "PAGE" && ancestor.type !== "DOCUMENT"; ancestor = ancestor.parent) {
+    if (selectorMatches(ancestor, parts, index - 1)) return true;
+    if (combinator === ">") return false;
+  }
+  return false;
+}
+
 function descendantsForQuery(input) {
   let nodes;
-  if (input.selector && typeof figma.currentPage.query === "function") {
-    nodes = figma.currentPage.query(input.selector).toArray();
+  if (input.selector) {
+    const parts = parseSelector(input.selector);
+    nodes = figma.currentPage.findAll((node) => selectorMatches(node, parts));
+    if (input.query) {
+      const query = input.query.toLowerCase();
+      nodes = nodes.filter((node) => node.name.toLowerCase().includes(query));
+    }
+    if (input.nodeTypes?.length) nodes = nodes.filter((node) => input.nodeTypes.includes(node.type));
   } else {
     nodes = figma.currentPage.findAll(() => true);
     if (input.query) {
@@ -941,7 +1022,15 @@ function focus(node) {
 }
 
 function removeFailedCreation(node, error) {
-  if (!node.removed) node.remove();
+  const id = node.id;
+  try {
+    if (!node.removed) node.remove();
+    if (!node.removed) throw new Error("Removal was not confirmed.");
+  } catch (cleanupError) {
+    const failure = new Error(`${errorMessage(error)}. Inspect node ${id} before retrying. Cleanup failed: ${errorMessage(cleanupError)}`);
+    failure.uncertainNodeIds = [id];
+    throw failure;
+  }
   throw error;
 }
 
@@ -983,19 +1072,27 @@ async function tokenPaint(hex, tokenId, opacity = 1) {
   if (!tokenId) return paint;
   const token = await figma.variables.getVariableByIdAsync(tokenId);
   if (!token || token.resolvedType !== "COLOR") throw new Error("The supplied colour token was not found or is not a colour variable.");
-  return figma.variables.setBoundVariableForPaint(paint, "color", token);
+  const bound = figma.variables.setBoundVariableForPaint(paint, "color", token);
+  // Binding can reset the paint to full opacity, so reapply the requested opacity explicitly.
+  return opacity === 1 ? bound : { ...bound, opacity };
 }
 
 async function applyVisualStyle(node, input) {
   let fill;
   let stroke;
-  if ((input.fillColor !== undefined || input.fillTokenId !== undefined) && "fills" in node) {
+  const hasFillSource = input.fillColor !== undefined || input.fillTokenId !== undefined;
+  if (input.noFill === true && hasFillSource) throw new Error("noFill cannot be combined with fillColor or fillTokenId.");
+  // No fill requested: either noFill, or an opacity of 0 with no colour/token to apply it to.
+  const clearFill = (input.noFill === true || (input.fillOpacity === 0 && !hasFillSource)) && "fills" in node;
+  if (hasFillSource && "fills" in node) {
     fill = await tokenPaint(input.fillColor, input.fillTokenId, input.fillOpacity ?? 1);
   }
   if ((input.strokeColor !== undefined || input.strokeTokenId !== undefined) && "strokes" in node) {
     stroke = await tokenPaint(input.strokeColor, input.strokeTokenId, input.strokeOpacity ?? 1);
   }
-  if (fill) node.fills = [fill];
+  // Resolve both tokens before touching the existing node.
+  if (clearFill) node.fills = [];
+  else if (fill) node.fills = [fill];
   if (stroke) node.strokes = [stroke];
   if (input.strokeWeight !== undefined && "strokeWeight" in node) node.strokeWeight = input.strokeWeight;
   if (input.opacity !== undefined && "opacity" in node) node.opacity = input.opacity;
@@ -1167,13 +1264,17 @@ async function composeFrame(input, reportProgress = async () => {}) {
     root.x = input.frame.x;
     root.y = input.frame.y;
     await applyVisualStyle(root, input.frame);
-    applyAutoLayout(root, { direction: input.frame.layout ?? "none", itemSpacing: input.frame.itemSpacing ?? 0, padding: input.frame.padding ?? 0 });
-    const rootBounds = layoutBounds(root);
-    if (!rootBounds || !root.parent || !("children" in root.parent)) throw new Error("The composed frame has no inspectable canvas placement.");
-    const placement = siblingCollisionReport(rootBounds, root.parent, [root.id, ...input.archiveNodeIds], false, 250);
-    if ((input.collisionPolicy ?? "reject") === "reject" && !placement.clear) {
-      throw new Error(`The composed frame would overlap ${placement.overlapCount} existing sibling node${placement.overlapCount === 1 ? "" : "s"}. Inspect canvas layout or choose collisionPolicy=report only when the overlap is intentional.`);
-    }
+    applyAutoLayout(root, { direction: input.frame.layout ?? "none", itemSpacing: input.frame.itemSpacing ?? 0, padding: input.frame.padding ?? 0, ...extraFrameLayout(input.frame) });
+    const checkPlacement = () => {
+      const bounds = layoutBounds(root);
+      if (!bounds || !root.parent || !("children" in root.parent)) throw new Error("The composed frame has no inspectable canvas placement.");
+      const report = siblingCollisionReport(bounds, root.parent, [root.id, ...input.archiveNodeIds], false, 250);
+      if ((input.collisionPolicy ?? "reject") === "reject" && !report.clear) {
+        throw new Error(`The composed frame would overlap ${report.overlapCount} existing sibling node${report.overlapCount === 1 ? "" : "s"}. Inspect canvas layout or choose collisionPolicy=report only when the overlap is intentional.`);
+      }
+      return report;
+    };
+    checkPlacement();
 
     for (let index = 0; index < input.elements.length; index += 1) {
       const element = input.elements[index];
@@ -1190,7 +1291,7 @@ async function composeFrame(input, reportProgress = async () => {}) {
         node.x = element.x;
         node.y = element.y;
         await applyVisualStyle(node, element);
-        applyAutoLayout(node, { direction: element.layout, itemSpacing: element.itemSpacing, padding: element.padding });
+        applyAutoLayout(node, { direction: element.layout, itemSpacing: element.itemSpacing, padding: element.padding, ...extraFrameLayout(element) });
       } else if (element.type === "rectangle") {
         node = figma.createRectangle();
         parent.appendChild(node);
@@ -1222,6 +1323,12 @@ async function composeFrame(input, reportProgress = async () => {}) {
     const exports = input.export ? [{ frameId: root.id, result: { ...(await screenshotNode(root, input)), nodeName: root.name } }] : [];
     focus(root);
     const verificationComplete = audits.every((item) => !item.error) && exports.every((item) => !item.error) && imageAudit.warningCount === 0;
+    if (preparedArchive && verificationComplete) {
+      await reportProgress({ phase: "archive", message: "Checking final layout before archiving.", current: 96, total: 100, percent: 96 });
+    }
+    // Auto-layout can resize the root as children are added. No asynchronous
+    // boundary between this final check and archiving the previous layout.
+    const placement = checkPlacement();
     const result = {
       ok: true,
       createdNodeIds: created.map((node) => node.id),
@@ -1235,7 +1342,6 @@ async function composeFrame(input, reportProgress = async () => {}) {
       verificationComplete,
     };
     if (preparedArchive && verificationComplete) {
-      await reportProgress({ phase: "archive", message: "Archiving the verified previous layout.", current: 96, total: 100, percent: 96 });
       const archived = archiveNodes({ nodeIds: input.archiveNodeIds, replacementNodeId: root.id, archiveName: input.archiveName, reason: input.archiveReason }, { ...preparedArchive, replacement: root });
       result.archived = archived.archive;
     } else if (preparedArchive) {
@@ -1292,14 +1398,21 @@ async function listPageTokens(input) {
   return result;
 }
 
+// A variant cannot report component property definitions itself; its component set owns them.
+function propertyOwner(component) {
+  return component.parent?.type === "COMPONENT_SET" ? component.parent : component;
+}
+
 function componentSummary(component, usageCount = 0) {
+  const owner = propertyOwner(component);
   return {
     id: component.id, key: component.key || null, name: component.name, description: component.description || "",
     remote: component.remote === true, usageCount,
     componentSet: component.parent?.type === "COMPONENT_SET"
       ? { id: component.parent.id, key: component.parent.key || null, name: component.parent.name, remote: component.parent.remote === true }
       : null,
-    componentProperties: cloneValue(component.componentPropertyDefinitions ?? {}),
+    ...(component.parent?.type === "COMPONENT_SET" ? { variantProperties: cloneValue(component.variantProperties ?? {}) } : {}),
+    componentProperties: cloneValue(owner.componentPropertyDefinitions ?? {}),
   };
 }
 
@@ -1375,23 +1488,95 @@ async function listDesignSystemAssets(input) {
   };
 }
 
-async function createComponentInstance(input) {
+function variantComponents(set) {
+  return (set.children ?? []).filter((child) => child.type === "COMPONENT");
+}
+
+function matchVariantProperty(variant, name) {
+  const properties = variant.variantProperties ?? {};
+  if (name in properties) return name;
+  return Object.keys(properties).find((key) => key.toLowerCase() === name.toLowerCase());
+}
+
+// Picks the variant of a set that matches the requested properties; unspecified
+// properties keep the set's default variant (or the base variant) values.
+function resolveVariant(set, requested, base) {
+  const variants = variantComponents(set);
+  if (variants.length === 0) throw new Error(`Component set ${set.name} (${set.id}) has no variants.`);
+  const start = base ?? set.defaultVariant ?? variants[0];
+  const wanted = { ...(start.variantProperties ?? {}) };
+  for (const [name, value] of Object.entries(requested ?? {})) {
+    const key = matchVariantProperty(start, name);
+    if (!key) throw new Error(`${set.name} has no variant property "${name}". Properties: ${Object.keys(start.variantProperties ?? {}).join(", ") || "none"}.`);
+    wanted[key] = value;
+  }
+  const matches = variants.filter((variant) => Object.entries(wanted).every(([key, value]) => (variant.variantProperties ?? {})[key] === value));
+  if (matches.length === 0) {
+    const available = variants.map((variant) => JSON.stringify(variant.variantProperties ?? {})).slice(0, 20).join("; ");
+    throw new Error(`${set.name} has no variant matching ${JSON.stringify(wanted)}. Available: ${available}.`);
+  }
+  return matches[0];
+}
+
+function validateBatchInstance(component, properties) {
+  const owner = propertyOwner(component);
+  if (component.remote || owner.remote || sceneNode(component.id).type !== "COMPONENT") {
+    throw new Error("A batch instance requires a local component on the confirmed page.");
+  }
+  const definitions = owner.componentPropertyDefinitions ?? {};
+  for (const [key, value] of Object.entries(properties ?? {})) {
+    const type = definitions[key]?.type;
+    if (type === "INSTANCE_SWAP" && typeof value === "string") {
+      const swap = sceneNode(value);
+      if (swap.type === "COMPONENT" && !swap.remote && !propertyOwner(swap).remote) continue;
+    } else if (type === "BOOLEAN" && typeof value === "boolean") continue;
+    else if (type === "TEXT" && typeof value === "string") continue;
+    throw new Error(`Invalid batch instance override "${key}". Use exact exposed keys, current-page component IDs for swaps and variantProperties for variants.`);
+  }
+}
+
+async function createComponentInstance(input, checkContext) {
   let component;
+  const hasVariantProperties = input.variantProperties && Object.keys(input.variantProperties).length > 0;
   if (input.componentId) {
-    component = await figma.getNodeByIdAsync(input.componentId);
-    if (component?.type !== "COMPONENT") throw new Error(`Component ${input.componentId} was not found in the current file.`);
+    const source = await figma.getNodeByIdAsync(input.componentId);
+    if (source?.type === "COMPONENT_SET") {
+      component = resolveVariant(source, input.variantProperties);
+    } else if (source?.type === "COMPONENT") {
+      if (hasVariantProperties) {
+        if (source.parent?.type !== "COMPONENT_SET") throw new Error(`variantProperties only apply to a component set or one of its variants; ${source.name} is a standalone component.`);
+        component = resolveVariant(source.parent, input.variantProperties, source);
+      } else {
+        component = source;
+      }
+    } else {
+      throw new Error(`Component ${input.componentId} was not found in the current file.`);
+    }
   } else {
     component = await figma.importComponentByKeyAsync(input.componentKey);
+    if (hasVariantProperties) {
+      if (component.parent?.type !== "COMPONENT_SET") throw new Error("variantProperties only apply to components that belong to a component set.");
+      component = resolveVariant(component.parent, input.variantProperties, component);
+    }
+  }
+  if (checkContext) {
+    await checkContext();
+    validateBatchInstance(component, input.componentProperties);
   }
   const instance = component.createInstance();
   try {
     appendToParent(instance, input.parentId);
-    instance.name = input.name ?? component.name;
+    instance.name = input.name ?? propertyOwner(component).name;
     instance.x = input.x;
     instance.y = input.y;
     if (input.componentProperties && Object.keys(input.componentProperties).length) instance.setProperties(input.componentProperties);
     focus(instance);
-    return { createdNodeIds: [instance.id], component: componentSummary(component), instance: serializeNode(instance), componentProperties: cloneValue(instance.componentProperties ?? {}) };
+    return {
+      createdNodeIds: [instance.id], instanceId: instance.id, component: componentSummary(component), instance: serializeNode(instance),
+      ...(component.parent?.type === "COMPONENT_SET" ? { variantProperties: cloneValue(component.variantProperties ?? {}) } : {}),
+      componentProperties: cloneValue(instance.componentProperties ?? {}),
+      exposedPropertyKeys: Object.keys(instance.componentProperties ?? {}),
+    };
   } catch (error) {
     removeFailedCreation(instance, error);
   }
@@ -1550,6 +1735,63 @@ function sceneNode(nodeId) {
   return node;
 }
 
+// Validate every rename before touching any node, so a stale or missing target
+// leaves the whole batch unapplied rather than half-renamed.
+function renameNodes(input) {
+  const seen = new Set();
+  const targets = input.renames.map((rename) => {
+    if (seen.has(rename.nodeId)) throw new Error(`Rename stopped before any change: node ${rename.nodeId} appears more than once.`);
+    seen.add(rename.nodeId);
+    const name = rename.name.trim();
+    if (!name) throw new Error(`Rename stopped before any change: the new name for node ${rename.nodeId} is blank.`);
+    let node;
+    try { node = sceneNode(rename.nodeId); }
+    catch (error) { throw new Error(`Rename stopped before any change: node ${rename.nodeId} was not found as a scene node on the current page (${errorMessage(error)})`); }
+    return { node, name, expectedName: rename.expectedName };
+  });
+
+  const mismatches = targets
+    .filter((target) => target.expectedName !== undefined && target.node.name !== target.expectedName)
+    .map((target) => ({ nodeId: target.node.id, expectedName: target.expectedName, currentName: target.node.name }));
+  if (mismatches.length > 0) {
+    throw new Error(`Rename stopped before any change: ${mismatches.length} node(s) no longer have the expected name. Re-read the names and retry. ${JSON.stringify(mismatches.slice(0, 10))}`);
+  }
+
+  const renamed = [];
+  const unchanged = [];
+  const attempted = [];
+  try {
+    for (const target of targets) {
+      const previousName = target.node.name;
+      if (previousName === target.name) {
+        unchanged.push({ nodeId: target.node.id, name: previousName });
+        continue;
+      }
+      attempted.push({ node: target.node, previousName });
+      target.node.name = target.name;
+      renamed.push({ nodeId: target.node.id, type: target.node.type, previousName, name: target.node.name });
+    }
+  } catch (error) {
+    const uncertain = [];
+    for (const { node, previousName } of attempted.reverse()) {
+      try { if (node.name !== previousName) node.name = previousName; } catch (_) {}
+      try { if (node.name !== previousName) uncertain.push(node.id); } catch (_) { uncertain.push(node.id); }
+    }
+    const recovery = uncertain.length ? `Inspect nodes ${uncertain.join(", ")} before retrying; their names may have changed.` : "Previous names verified.";
+    const failure = new Error(`Rename failed: ${errorMessage(error)}. ${recovery}`);
+    failure.uncertainNodeIds = uncertain;
+    throw failure;
+  }
+  return {
+    page: { id: figma.currentPage.id, name: figma.currentPage.name },
+    mutatedNodeIds: renamed.map((entry) => entry.nodeId),
+    renamedCount: renamed.length,
+    unchangedCount: unchanged.length,
+    renamed,
+    unchanged,
+  };
+}
+
 function autoLayoutNode(nodeId) {
   if (nodeId) {
     return compatibleAutoLayoutNode(figma.currentPage.findOne((node) => node.id === nodeId));
@@ -1569,9 +1811,1445 @@ function applyAutoLayout(node, input) {
     node.paddingBottom = input.padding;
     node.paddingLeft = input.padding;
   }
+  // Additive: per-side padding, axis sizing and alignment apply only when supplied.
+  const extras = extraFrameLayout(input);
+  if (Object.keys(extras).length) applyAssignments(node, layoutPlan(node, extras));
 }
 
-async function execute(name, input, reportProgress = async () => {}) {
+// ---------------------------------------------------------------------------
+// Design-system tools: variables, bindings, styles, components, pages, layout.
+// Check known constraints before writing. Some native changes cannot be reversed.
+// ---------------------------------------------------------------------------
+
+const colorWithAlphaPattern = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
+const variableScopeNames = new Set([
+  "ALL_SCOPES", "TEXT_CONTENT", "CORNER_RADIUS", "WIDTH_HEIGHT", "GAP", "ALL_FILLS", "FRAME_FILL", "SHAPE_FILL", "TEXT_FILL",
+  "STROKE_COLOR", "STROKE_FLOAT", "EFFECT_FLOAT", "EFFECT_COLOR", "OPACITY", "FONT_FAMILY", "FONT_STYLE", "FONT_WEIGHT",
+  "FONT_SIZE", "LINE_HEIGHT", "LETTER_SPACING", "PARAGRAPH_SPACING", "PARAGRAPH_INDENT",
+]);
+
+function hexToColorAlpha(hex) {
+  return { ...hexToColor(hex), a: hex.length === 9 ? Number.parseInt(hex.slice(7, 9), 16) / 255 : 1 };
+}
+
+function describeValue(value) {
+  return typeof value === "string" ? `"${value}"` : JSON.stringify(value);
+}
+
+function isAliasValue(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && typeof value.alias === "string";
+}
+
+function validateVariableLiteral(type, value, where) {
+  if (type === "COLOR") {
+    if (typeof value !== "string" || !colorWithAlphaPattern.test(value)) throw new Error(`${where}: COLOR values must be #RRGGBB or #RRGGBBAA, got ${describeValue(value)}.`);
+  } else if (type === "FLOAT") {
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${where}: FLOAT values must be finite numbers, got ${describeValue(value)}.`);
+  } else if (type === "STRING") {
+    if (typeof value !== "string") throw new Error(`${where}: STRING values must be strings, got ${describeValue(value)}.`);
+  } else if (type === "BOOLEAN") {
+    if (typeof value !== "boolean") throw new Error(`${where}: BOOLEAN values must be true or false, got ${describeValue(value)}.`);
+  } else {
+    throw new Error(`${where}: unsupported variable type "${type}".`);
+  }
+}
+
+function variableLiteralValue(type, value) {
+  return type === "COLOR" ? hexToColorAlpha(value) : value;
+}
+
+function variableAliasCycle(plan) {
+  const modes = new Set(plan.flatMap((entry) => Object.keys(entry.values)));
+  for (const mode of modes) {
+    const state = new Map();
+    const visit = (entry) => {
+      if (state.get(entry) === "done") return false;
+      if (state.get(entry) === "active") return true;
+      state.set(entry, "active");
+      const target = entry.aliases.get(mode);
+      if (target?.entry && visit(target.entry)) return true;
+      state.set(entry, "done");
+      return false;
+    };
+    for (const entry of plan) if (visit(entry)) return true;
+  }
+  return false;
+}
+
+async function createVariables(input) {
+  const fail = (message) => { throw new Error(`No variables were created or changed: ${message}`); };
+  const modeNames = input.modes.map((mode) => mode.trim());
+  if (modeNames.length === 0 || modeNames.some((mode) => !mode)) fail("every mode needs a name.");
+  if (new Set(modeNames).size !== modeNames.length) fail("mode names must be unique.");
+  if (input.variables.length === 0) fail("supply at least one variable.");
+  if (input.variables.length > 200) fail("at most 200 variables can be created per call.");
+
+  const collections = await figma.variables.getLocalVariableCollectionsAsync();
+  const existingCollection = collections.find((candidate) => candidate.name === input.collectionName);
+  const allVariables = await figma.variables.getLocalVariablesAsync();
+  const sameCollection = existingCollection ? allVariables.filter((variable) => variable.variableCollectionId === existingCollection.id) : [];
+  const existingByName = new Map(sameCollection.map((variable) => [variable.name, variable]));
+  const otherVariables = allVariables.filter((variable) => !existingCollection || variable.variableCollectionId !== existingCollection.id);
+  const existingModeNames = new Set((existingCollection?.modes ?? []).map((mode) => mode.name));
+  const newModeNames = existingCollection ? modeNames.filter((mode) => !existingModeNames.has(mode)) : modeNames.slice(1);
+
+  const seen = new Set();
+  const plan = input.variables.map((spec) => {
+    const name = spec.name.trim();
+    if (!name) fail("a variable name is blank.");
+    if (seen.has(name)) fail(`variable "${name}" appears more than once.`);
+    seen.add(name);
+    const where = `Variable "${name}"`;
+    const existing = existingByName.get(name);
+    if (existing && existing.resolvedType !== spec.type) fail(`${where} already exists in "${input.collectionName}" as ${existing.resolvedType}, not ${spec.type}.`);
+    const values = spec.values ?? {};
+    const valueModes = Object.keys(values);
+    if (valueModes.length === 0) fail(`${where} has no values.`);
+    for (const mode of valueModes) if (!modeNames.includes(mode)) fail(`${where} has a value for unknown mode "${mode}". Declared modes: ${modeNames.join(", ")}.`);
+    if (!existing) for (const mode of modeNames) if (!(mode in values)) fail(`${where} is new, so it needs a value for mode "${mode}".`);
+    for (const scope of spec.scopes ?? []) if (!variableScopeNames.has(scope)) fail(`${where} has unknown scope "${scope}".`);
+    for (const mode of valueModes) if (!isAliasValue(values[mode])) validateVariableLiteral(spec.type, values[mode], `${where}, mode "${mode}"`);
+    return { name, type: spec.type, values, scopes: spec.scopes, description: spec.description, existing, aliases: new Map() };
+  });
+
+  const plannedByName = new Map(plan.map((entry) => [entry.name, entry]));
+  for (const entry of plan) {
+    for (const [mode, value] of Object.entries(entry.values)) {
+      if (!isAliasValue(value)) continue;
+      const where = `Variable "${entry.name}", mode "${mode}"`;
+      const reference = value.alias.trim();
+      let target;
+      if (reference.startsWith("VariableID:")) {
+        const found = allVariables.find((variable) => variable.id === reference);
+        if (!found) fail(`${where} aliases ${reference}, which was not found.`);
+        const plannedMatch = plan.find((candidate) => candidate.existing?.id === found.id);
+        target = plannedMatch ? { entry: plannedMatch, type: plannedMatch.type, label: plannedMatch.name } : { variable: found, type: found.resolvedType, label: found.name };
+      } else if (plannedByName.has(reference)) {
+        const found = plannedByName.get(reference);
+        target = { entry: found, type: found.type, label: found.name };
+      } else if (existingByName.has(reference)) {
+        const found = existingByName.get(reference);
+        target = { variable: found, type: found.resolvedType, label: found.name };
+      } else {
+        const matches = otherVariables.filter((variable) => variable.name === reference);
+        if (matches.length === 0) fail(`${where} aliases "${reference}", which does not exist in this collection or any other local collection.`);
+        if (matches.length > 1) fail(`${where} aliases "${reference}", which exists in ${matches.length} other collections. Alias it by variable ID instead.`);
+        target = { variable: matches[0], type: matches[0].resolvedType, label: matches[0].name };
+      }
+      if (target.entry === entry) fail(`${where} aliases itself.`);
+      if (target.type !== entry.type) fail(`${where} is ${entry.type} but aliases "${target.label}", which is ${target.type}.`);
+      entry.aliases.set(mode, target);
+    }
+  }
+  if (variableAliasCycle(plan)) fail("the supplied aliases form a cycle.");
+
+  let collection = existingCollection;
+  const createdCollection = !existingCollection;
+  const createdVariables = [];
+  const addedModeIds = [];
+  const snapshots = [];
+  try {
+    if (!collection) {
+      collection = figma.variables.createVariableCollection(input.collectionName);
+      collection.renameMode(collection.defaultModeId, modeNames[0]);
+    }
+    for (const mode of newModeNames) addedModeIds.push(collection.addMode(mode));
+    const modeIds = new Map(collection.modes.map((mode) => [mode.name, mode.modeId]));
+    for (const entry of plan) {
+      if (entry.existing) {
+        entry.variable = entry.existing;
+        snapshots.push({ variable: entry.variable, scopes: entry.variable.scopes, description: entry.variable.description, valuesByMode: { ...(entry.variable.valuesByMode ?? {}) }, modes: Object.keys(entry.values).map((mode) => modeIds.get(mode)) });
+      } else {
+        entry.variable = figma.variables.createVariable(entry.name, collection, entry.type);
+        createdVariables.push(entry.variable);
+      }
+    }
+    for (const entry of plan) {
+      for (const [mode, value] of Object.entries(entry.values)) {
+        const target = entry.aliases.get(mode);
+        const resolved = target
+          ? figma.variables.createVariableAlias(target.entry ? target.entry.variable : target.variable)
+          : variableLiteralValue(entry.type, value);
+        entry.variable.setValueForMode(modeIds.get(mode), resolved);
+      }
+      if (entry.scopes !== undefined) entry.variable.scopes = entry.scopes;
+      if (entry.description !== undefined) entry.variable.description = entry.description;
+    }
+  } catch (error) {
+    const uncertain = [];
+    for (const snapshot of snapshots) {
+      try {
+        for (const modeId of snapshot.modes) if (snapshot.valuesByMode[modeId] !== undefined) snapshot.variable.setValueForMode(modeId, snapshot.valuesByMode[modeId]);
+        snapshot.variable.scopes = snapshot.scopes;
+        snapshot.variable.description = snapshot.description;
+        // Restoring a literal cannot recover a previously unset mode.
+        const unresolved = snapshot.modes.filter((id) => !addedModeIds.includes(id) &&
+          snapshot.valuesByMode[id] === undefined && snapshot.variable.valuesByMode[id] !== undefined);
+        if (unresolved.length) uncertain.push(`${snapshot.variable.id} (modes ${unresolved.join(", ")})`);
+      } catch (_) { uncertain.push(snapshot.variable.id); }
+    }
+    for (const variable of createdVariables) {
+      const id = variable.id;
+      try { variable.remove(); } catch (_) { uncertain.push(id); }
+    }
+    if (createdCollection && collection) {
+      const id = collection.id;
+      try { collection.remove(); } catch (_) { uncertain.push(id); }
+    } else for (const modeId of addedModeIds) {
+      try { collection.removeMode(modeId); } catch (_) { uncertain.push(`${collection.id} (mode ${modeId})`); }
+    }
+    if (uncertain.length) throw new Error(`${errorMessage(error)}. Variable recovery incomplete. Inspect ${uncertain.join(", ")} before retrying.`);
+    throw error;
+  }
+
+  return {
+    collection: { id: collection.id, name: collection.name, modes: collection.modes.map((mode) => ({ modeId: mode.modeId, name: mode.name })) },
+    createdCollection,
+    addedModes: newModeNames,
+    variables: plan.map((entry) => ({
+      id: entry.variable.id,
+      name: entry.variable.name,
+      type: entry.type,
+      created: !entry.existing,
+      values: Object.fromEntries(Object.entries(entry.values).map(([mode, value]) => [mode, isAliasValue(value) ? { alias: entry.aliases.get(mode).label } : value])),
+    })),
+  };
+}
+
+const boundVariableTypes = {
+  cornerRadius: "FLOAT", topLeftRadius: "FLOAT", topRightRadius: "FLOAT", bottomLeftRadius: "FLOAT", bottomRightRadius: "FLOAT",
+  itemSpacing: "FLOAT", counterAxisSpacing: "FLOAT", paddingLeft: "FLOAT", paddingRight: "FLOAT", paddingTop: "FLOAT", paddingBottom: "FLOAT",
+  width: "FLOAT", height: "FLOAT", minWidth: "FLOAT", maxWidth: "FLOAT", minHeight: "FLOAT", maxHeight: "FLOAT",
+  strokeWeight: "FLOAT", opacity: "FLOAT", fontSize: "FLOAT", lineHeight: "FLOAT", letterSpacing: "FLOAT",
+  visible: "BOOLEAN", characters: "STRING", fills: "COLOR", strokes: "COLOR",
+};
+const boundTextFields = new Set(["fontSize", "lineHeight", "letterSpacing", "characters"]);
+const boundAutoLayoutFields = new Set(["itemSpacing", "counterAxisSpacing", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom"]);
+const boundCornerFields = ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"];
+
+function boundVariableId(node, field) {
+  const binding = node.boundVariables?.[field];
+  return Array.isArray(binding) ? binding[0]?.id : binding?.id;
+}
+
+async function bindVariables(input) {
+  const fail = (message) => { throw new Error(`No variables were bound: ${message}`); };
+  if (input.bindings.length === 0) fail("supply at least one binding.");
+  if (input.bindings.length > 200) fail("at most 200 bindings can be applied per call.");
+  const seen = new Set();
+  const variableCache = new Map();
+  const loadedText = new Set();
+  const plan = [];
+  for (const binding of input.bindings) {
+    const field = binding.field;
+    const paintIndex = binding.paintIndex ?? 0;
+    const where = `Binding ${binding.nodeId}.${field}`;
+    if (!(field in boundVariableTypes)) fail(`${where}: "${field}" is not a bindable field.`);
+    const key = `${binding.nodeId}\u0000${field}\u0000${field === "fills" || field === "strokes" ? paintIndex : 0}`;
+    if (seen.has(key)) fail(`${where} appears more than once.`);
+    seen.add(key);
+    let node;
+    try { node = sceneNode(binding.nodeId); }
+    catch (error) { fail(`${where}: node ${binding.nodeId} was not found as a scene node on the current page (${errorMessage(error)})`); }
+    if (!variableCache.has(binding.variableId)) variableCache.set(binding.variableId, await figma.variables.getVariableByIdAsync(binding.variableId));
+    const variable = variableCache.get(binding.variableId);
+    if (!variable) fail(`${where}: variable ${binding.variableId} was not found.`);
+    if (variable.resolvedType !== boundVariableTypes[field]) fail(`${where}: ${field} needs a ${boundVariableTypes[field]} variable but "${variable.name}" is ${variable.resolvedType}.`);
+    if (boundTextFields.has(field) && node.type !== "TEXT") fail(`${where}: ${field} applies to text nodes only (${node.name} is ${node.type}).`);
+    if (boundAutoLayoutFields.has(field) && (!("layoutMode" in node) || node.layoutMode === "NONE")) fail(`${where}: ${field} needs an auto-layout frame, component or instance.`);
+    if (field === "cornerRadius" && !("cornerRadius" in node)) fail(`${where}: ${node.name} (${node.type}) has no corner radius.`);
+    if ((field === "fills" || field === "strokes")) {
+      if (!(field in node)) fail(`${where}: ${node.name} (${node.type}) has no ${field}.`);
+      const paints = node[field];
+      if (paints === figma.mixed) fail(`${where}: ${field} are mixed; set one fill on the node first.`);
+      if (paints.length === 0 && paintIndex !== 0) fail(`${where}: ${node.name} has no ${field}, so only paintIndex 0 is allowed.`);
+      if (paints.length > 0 && !paints[paintIndex]) fail(`${where}: ${node.name} has no ${field} at paintIndex ${paintIndex}.`);
+      if (paints.length > 0 && paints[paintIndex].type !== "SOLID") fail(`${where}: ${field}[${paintIndex}] is ${paints[paintIndex].type}; only solid paints can bind a colour variable.`);
+    } else if (!(field in node) && field !== "cornerRadius") {
+      fail(`${where}: ${node.name} (${node.type}) has no ${field}.`);
+    }
+    if (node.type === "TEXT" && boundTextFields.has(field) && !loadedText.has(node.id)) {
+      loadedText.add(node.id);
+      await loadCurrentTextFonts(node);
+    }
+    plan.push({ node, field, paintIndex, variable });
+  }
+
+  const undo = [];
+  const restoreBinding = async (step) => {
+    if (step.paints) { step.node[step.field] = step.paints; return; }
+    for (const target of step.targets) {
+      if (target.previousId) {
+        const previous = await figma.variables.getVariableByIdAsync(target.previousId);
+        if (previous) { step.node.setBoundVariable(target.field, previous); continue; }
+      }
+      step.node.setBoundVariable(target.field, null);
+      if (target.field === "width" || target.field === "height") {
+        if (typeof target.value === "number") step.node.resize(target.field === "width" ? target.value : step.node.width, target.field === "height" ? target.value : step.node.height);
+      } else if (target.value !== undefined && target.value !== figma.mixed) {
+        step.node[target.field] = target.value;
+      }
+    }
+  };
+  try {
+    for (const item of plan) {
+      const { node, field, variable } = item;
+      if (field === "fills" || field === "strokes") {
+        const original = cloneValue(node[field]);
+        undo.push({ node, field, paints: original });
+        const paints = cloneValue(original);
+        if (paints.length === 0) paints.push(solidPaint("#000000"));
+        paints[item.paintIndex] = figma.variables.setBoundVariableForPaint(paints[item.paintIndex], "color", variable);
+        node[field] = paints;
+      } else {
+        const fields = field === "cornerRadius" ? boundCornerFields : [field];
+        const step = { node, targets: fields.map((target) => ({ field: target, previousId: boundVariableId(node, target), value: node[target] })) };
+        undo.push(step);
+        for (const target of fields) node.setBoundVariable(target, variable);
+      }
+    }
+  } catch (error) {
+    for (const step of undo.reverse()) { try { await restoreBinding(step); } catch (_) {} }
+    throw error;
+  }
+  const nodeIds = [...new Set(plan.map((item) => item.node.id))];
+  return {
+    mutatedNodeIds: nodeIds,
+    boundCount: plan.length,
+    bindings: plan.map((item) => ({ nodeId: item.node.id, field: item.field, ...(item.field === "fills" || item.field === "strokes" ? { paintIndex: item.paintIndex } : {}), variableId: item.variable.id, variableName: item.variable.name })),
+  };
+}
+
+// ---- Styles ----------------------------------------------------------------
+
+function styleNameList(styles, kind) {
+  const names = new Set();
+  for (const spec of styles) {
+    const name = spec.name.trim();
+    if (!name) throw new Error(`No ${kind} styles were created or changed: a style name is blank.`);
+    if (names.has(name)) throw new Error(`No ${kind} styles were created or changed: style "${name}" appears more than once.`);
+    names.add(name);
+  }
+}
+
+async function applyStyleBatch(styles, existingStyles, createStyle, assign, snapshotKeys) {
+  const byName = new Map(existingStyles.map((style) => [style.name, style]));
+  const created = [];
+  const snapshots = [];
+  const results = [];
+  try {
+    for (const spec of styles) {
+      const name = spec.name.trim();
+      let style = byName.get(name);
+      const isNew = !style;
+      if (isNew) {
+        style = createStyle();
+        created.push(style);
+      } else {
+        snapshots.push({ style, values: Object.fromEntries(snapshotKeys.map((key) => [key, style[key]])) });
+      }
+      style.name = name;
+      await assign(style, spec);
+      if (spec.description !== undefined) style.description = spec.description;
+      results.push({ id: style.id, name: style.name, created: isNew });
+    }
+  } catch (error) {
+    for (const snapshot of snapshots) {
+      for (const [key, value] of Object.entries(snapshot.values)) { try { snapshot.style[key] = value; } catch (_) {} }
+    }
+    for (const style of created) { try { style.remove(); } catch (_) {} }
+    throw error;
+  }
+  return results;
+}
+
+function figmaMeasure(value, label, { allowAuto = false } = {}) {
+  if (typeof value === "number") return { unit: "PIXELS", value };
+  if (allowAuto && value === "auto") return { unit: "AUTO" };
+  if (value && typeof value === "object" && (value.unit === "PIXELS" || value.unit === "PERCENT") && Number.isFinite(value.value)) return { unit: value.unit, value: value.value };
+  throw new Error(`${label} must be a number of pixels or {unit: "PIXELS" | "PERCENT", value}.`);
+}
+
+function figmaTextDecoration(value = "none") {
+  return value.toUpperCase();
+}
+
+async function createTextStyles(input) {
+  if (input.styles.length === 0) throw new Error("No text styles were created or changed: supply at least one style.");
+  styleNameList(input.styles, "text");
+  const fontsLoaded = new Set();
+  for (const spec of input.styles) {
+    const label = `Text style "${spec.name}"`;
+    if (!Number.isFinite(spec.fontSize) || spec.fontSize <= 0) throw new Error(`No text styles were created or changed: ${label} needs a positive fontSize.`);
+    if (spec.lineHeight !== undefined) figmaMeasure(spec.lineHeight, `${label} lineHeight`, { allowAuto: true });
+    if (spec.letterSpacing !== undefined) figmaMeasure(spec.letterSpacing, `${label} letterSpacing`);
+    const key = `${spec.fontFamily}\u0000${spec.fontStyle}`;
+    if (fontsLoaded.has(key)) continue;
+    try { await figma.loadFontAsync({ family: spec.fontFamily, style: spec.fontStyle }); }
+    catch (error) { throw new Error(`No text styles were created or changed: ${label} needs the font "${spec.fontFamily} ${spec.fontStyle}", which could not be loaded (${errorMessage(error)}). Use figma_list_fonts to see installed families and styles.`); }
+    fontsLoaded.add(key);
+  }
+  const styles = await applyStyleBatch(
+    input.styles,
+    await figma.getLocalTextStylesAsync(),
+    () => figma.createTextStyle(),
+    async (style, spec) => {
+      style.fontName = { family: spec.fontFamily, style: spec.fontStyle };
+      style.fontSize = spec.fontSize;
+      if (spec.lineHeight !== undefined) style.lineHeight = figmaMeasure(spec.lineHeight, "lineHeight", { allowAuto: true });
+      if (spec.letterSpacing !== undefined) style.letterSpacing = figmaMeasure(spec.letterSpacing, "letterSpacing");
+      if (spec.textCase !== undefined) style.textCase = figmaTextCase(spec.textCase);
+      if (spec.textDecoration !== undefined) style.textDecoration = figmaTextDecoration(spec.textDecoration);
+    },
+    ["name", "description", "fontName", "fontSize", "lineHeight", "letterSpacing", "textCase", "textDecoration"],
+  );
+  return { styles };
+}
+
+function effectFromSpec(effect, label) {
+  const visible = effect.visible ?? true;
+  if (effect.type === "LAYER_BLUR" || effect.type === "BACKGROUND_BLUR") {
+    if (!Number.isFinite(effect.radius) || effect.radius < 0) throw new Error(`${label}: blur effects need a radius of 0 or more.`);
+    return { type: effect.type, radius: effect.radius, visible };
+  }
+  if (effect.type !== "DROP_SHADOW" && effect.type !== "INNER_SHADOW") throw new Error(`${label}: unsupported effect type "${effect.type}".`);
+  const hex = effect.color ?? "#000000";
+  if (!colorWithAlphaPattern.test(hex)) throw new Error(`${label}: shadow colour must be #RRGGBB or #RRGGBBAA.`);
+  const color = hexToColorAlpha(hex);
+  if (effect.opacity !== undefined) color.a = effect.opacity;
+  for (const field of ["offsetX", "offsetY", "radius"]) {
+    if (!Number.isFinite(effect[field])) throw new Error(`${label}: shadow effects need ${field}.`);
+  }
+  return {
+    type: effect.type,
+    color,
+    offset: { x: effect.offsetX, y: effect.offsetY },
+    radius: effect.radius,
+    spread: effect.spread ?? 0,
+    visible,
+    blendMode: effect.blendMode ?? "NORMAL",
+  };
+}
+
+async function createEffectStyles(input) {
+  if (input.styles.length === 0) throw new Error("No effect styles were created or changed: supply at least one style.");
+  styleNameList(input.styles, "effect");
+  const prepared = new Map();
+  for (const spec of input.styles) {
+    if (!spec.effects || spec.effects.length === 0) throw new Error(`No effect styles were created or changed: style "${spec.name}" needs at least one effect.`);
+    prepared.set(spec, spec.effects.map((effect, index) => effectFromSpec(effect, `Effect style "${spec.name}", effect ${index + 1}`)));
+  }
+  const styles = await applyStyleBatch(
+    input.styles,
+    await figma.getLocalEffectStylesAsync(),
+    () => figma.createEffectStyle(),
+    async (style, spec) => { style.effects = prepared.get(spec); },
+    ["name", "description", "effects"],
+  );
+  return { styles };
+}
+
+async function createPaintStyles(input) {
+  if (input.styles.length === 0) throw new Error("No paint styles were created or changed: supply at least one style.");
+  styleNameList(input.styles, "paint");
+  const paints = new Map();
+  for (const spec of input.styles) {
+    const label = `Paint style "${spec.name}"`;
+    if (typeof spec.color !== "string" || !colorWithAlphaPattern.test(spec.color)) throw new Error(`No paint styles were created or changed: ${label} needs a #RRGGBB or #RRGGBBAA colour.`);
+    if (spec.opacity !== undefined && (!Number.isFinite(spec.opacity) || spec.opacity < 0 || spec.opacity > 1)) throw new Error(`No paint styles were created or changed: ${label} opacity must be between 0 and 1.`);
+    let variable;
+    if (spec.colorVariableId) {
+      variable = await figma.variables.getVariableByIdAsync(spec.colorVariableId);
+      if (!variable || variable.resolvedType !== "COLOR") throw new Error(`No paint styles were created or changed: ${label} refers to a colour variable that was not found or is not COLOR.`);
+    }
+    const alpha = spec.opacity ?? (spec.color.length === 9 ? Number.parseInt(spec.color.slice(7, 9), 16) / 255 : 1);
+    paints.set(spec, { hex: spec.color.slice(0, 7), alpha, variable });
+  }
+  const styles = await applyStyleBatch(
+    input.styles,
+    await figma.getLocalPaintStylesAsync(),
+    () => figma.createPaintStyle(),
+    async (style, spec) => {
+      const { hex, alpha, variable } = paints.get(spec);
+      let paint = solidPaint(hex, alpha);
+      if (variable) paint = figma.variables.setBoundVariableForPaint(paint, "color", variable);
+      style.paints = [paint];
+    },
+    ["name", "description", "paints"],
+  );
+  return { styles };
+}
+
+async function applyStyles(input) {
+  const node = sceneNode(input.nodeId);
+  const requests = [
+    ["textStyleId", "TEXT", input.textStyleId, "setTextStyleIdAsync", (target) => target.type === "TEXT", "text nodes"],
+    ["effectStyleId", "EFFECT", input.effectStyleId, "setEffectStyleIdAsync", (target) => "effects" in target, "nodes with effects"],
+    ["fillStyleId", "PAINT", input.fillStyleId, "setFillStyleIdAsync", (target) => "fills" in target, "nodes with fills"],
+    ["strokeStyleId", "PAINT", input.strokeStyleId, "setStrokeStyleIdAsync", (target) => "strokes" in target, "nodes with strokes"],
+  ].filter(([, , id]) => id !== undefined);
+  if (requests.length === 0) throw new Error("Supply at least one of textStyleId, effectStyleId, fillStyleId or strokeStyleId.");
+  for (const [property, styleType, id, , supported, supportedLabel] of requests) {
+    const style = await figma.getStyleByIdAsync(id);
+    if (!style) throw new Error(`No styles were applied: ${property} ${id} was not found.`);
+    if (style.type !== styleType) throw new Error(`No styles were applied: ${property} ${id} is a ${style.type} style, not ${styleType}.`);
+    if (!supported(node)) throw new Error(`No styles were applied: ${property} only applies to ${supportedLabel}; ${node.name} is ${node.type}.`);
+    if (node[property] === figma.mixed) throw new Error(`No styles were applied: ${node.id}.${property} is mixed and requires range-aware editing.`);
+    if (styleType === "TEXT") {
+      await loadCurrentTextFonts(node);
+      await figma.loadFontAsync(style.fontName);
+    }
+  }
+  const previous = [];
+  try {
+    for (const [property, , id, setter] of requests) {
+      previous.push([property, setter, node[property]]);
+      await node[setter](id);
+    }
+    focus(node);
+    return {
+      mutatedNodeIds: [node.id],
+      applied: Object.fromEntries(requests.map(([property, , id]) => [property, id])),
+      node: serializeNode(node),
+    };
+  } catch (error) {
+    const uncertain = [];
+    for (const [property, setter, value] of previous.reverse()) {
+      try {
+        if (typeof value === "string" && node[property] !== value) await node[setter](value);
+        // Detaching a style cannot recreate arbitrary local formatting.
+        if (!value || node[property] !== value) uncertain.push(property);
+      } catch (_) { uncertain.push(property); }
+    }
+    if (uncertain.length) throw new Error(`${errorMessage(error)}. Inspect local formatting on ${node.id} before retrying: ${uncertain.join(", ")}.`);
+    throw error;
+  }
+}
+
+// ---- Components ------------------------------------------------------------
+
+async function createComponents(input) {
+  const fail = (message) => { throw new Error(`No components were created: ${message}`); };
+  if (input.nodeIds.length === 0) fail("supply at least one node ID.");
+  if (input.nodeIds.length > 100) fail("at most 100 nodes can be converted per call.");
+  if (input.names && input.names.length !== input.nodeIds.length) fail("names must have one entry per node ID.");
+  if (input.descriptions && input.descriptions.length !== input.nodeIds.length) fail("descriptions must have one entry per node ID.");
+  if (input.descriptionMarkdowns && input.descriptionMarkdowns.length !== input.nodeIds.length) fail("descriptionMarkdowns must have one entry per node ID.");
+  const seen = new Set();
+  const targets = input.nodeIds.map((nodeId, index) => {
+    if (seen.has(nodeId)) fail(`node ${nodeId} appears more than once.`);
+    seen.add(nodeId);
+    let node;
+    try { node = sceneNode(nodeId); }
+    catch (error) { fail(`node ${nodeId} was not found as a scene node on the current page (${errorMessage(error)})`); }
+    if (node.type !== "FRAME" && node.type !== "GROUP") fail(`${node.name} (${nodeId}) is ${node.type}; only frames and groups can be converted.`);
+    for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) {
+      if (["INSTANCE", "COMPONENT", "COMPONENT_SET"].includes(ancestor.type)) {
+        fail(`${node.name} (${nodeId}) is inside ${ancestor.type} ${ancestor.id} and cannot be converted.`);
+      }
+    }
+    const name = input.names ? input.names[index].trim() : undefined;
+    if (input.names && !name) fail(`the name for ${nodeId} is blank.`);
+    return { node, name, description: input.descriptions?.[index], descriptionMarkdown: input.descriptionMarkdowns?.[index] };
+  });
+  for (const target of targets) {
+    for (let ancestor = target.node.parent; ancestor; ancestor = ancestor.parent) {
+      if (seen.has(ancestor.id)) fail(`${target.node.name} (${target.node.id}) is nested inside ${ancestor.name} (${ancestor.id}), which is also being converted. Convert them in separate calls, innermost first.`);
+    }
+  }
+  const components = [];
+  let convertingId;
+  try {
+    for (const target of targets) {
+      convertingId = target.node.id;
+      const component = figma.createComponentFromNode(target.node);
+      convertingId = undefined;
+      components.push(component);
+      if (target.name) component.name = target.name;
+      if (target.description !== undefined) component.description = target.description;
+      if (target.descriptionMarkdown !== undefined && "descriptionMarkdown" in component) component.descriptionMarkdown = target.descriptionMarkdown;
+    }
+    focus(components[0]);
+    return { createdNodeIds: components.map((component) => component.id), components: components.map((component) => serializeNode(component)) };
+  } catch (error) {
+    const createdNodeIds = components.map((component) => component.id);
+    const uncertain = convertingId ? ` Inspect source ${convertingId} before retrying.` : "";
+    const failure = new Error(`${errorMessage(error)} (Converted ${components.length} of ${targets.length} before the failure: ${createdNodeIds.join(", ") || "none"}.)${uncertain}`);
+    failure.createdNodeIds = createdNodeIds;
+    if (convertingId) failure.uncertainNodeIds = [convertingId];
+    throw failure;
+  }
+}
+
+function parseVariantName(name) {
+  const properties = new Map();
+  for (const part of name.split(",")) {
+    const separator = part.indexOf("=");
+    if (separator <= 0) return null;
+    const key = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
+    if (!key || !value || properties.has(key)) return null;
+    properties.set(key, value);
+  }
+  return properties.size ? properties : null;
+}
+
+async function combineAsVariants(input) {
+  const fail = (message) => { throw new Error(`No variant set was created: ${message}`); };
+  const name = input.name.trim();
+  if (!name) fail("the set name is blank.");
+  if (input.componentIds.length === 0) fail("supply at least one component ID.");
+  const seen = new Set();
+  const components = input.componentIds.map((componentId) => {
+    if (seen.has(componentId)) fail(`component ${componentId} appears more than once.`);
+    seen.add(componentId);
+    let node;
+    try { node = sceneNode(componentId); }
+    catch (error) { fail(`component ${componentId} was not found on the current page (${errorMessage(error)})`); }
+    if (node.type !== "COMPONENT") fail(`${node.name} (${componentId}) is ${node.type}, not a standalone COMPONENT.`);
+    if (node.parent?.type === "COMPONENT_SET") fail(`${node.name} (${componentId}) is already a variant of a component set.`);
+    return node;
+  });
+  const parsed = components.map((component) => {
+    const properties = parseVariantName(component.name);
+    if (!properties) fail(`"${component.name}" (${component.id}) is not in "Property=Value, Property=Value" form. Rename it first (figma_rename_nodes).`);
+    return { component, properties };
+  });
+  const propertyKeys = [...parsed[0].properties.keys()].sort();
+  const combinations = new Set();
+  for (const { component, properties } of parsed) {
+    const keys = [...properties.keys()].sort();
+    if (keys.join("\u0000") !== propertyKeys.join("\u0000")) fail(`"${component.name}" has properties [${keys.join(", ")}] but the first variant has [${propertyKeys.join(", ")}]. Every variant needs the same property names.`);
+    const combination = keys.map((key) => `${key}=${properties.get(key)}`).join("\u0000");
+    if (combinations.has(combination)) fail(`"${component.name}" duplicates another variant's property values.`);
+    combinations.add(combination);
+  }
+  const parent = components[0].parent;
+  if (!parent || !("appendChild" in parent)) fail("the first component has no valid parent for the set.");
+  if (components.some((component) => component.parent?.id !== parent.id)) fail("variants must share one parent. Explicitly place them together first.");
+  if (input.layout && (!Number.isInteger(input.layout.columns) || input.layout.columns < 1)) fail("layout.columns must be a whole number of 1 or more.");
+
+  let set;
+  try {
+    set = figma.combineAsVariants(components, parent);
+  } catch (error) {
+    const failure = new Error(`${errorMessage(error)}. Figma did not return a set. Inspect components ${input.componentIds.join(", ")} before retrying.`);
+    failure.uncertainNodeIds = input.componentIds;
+    throw failure;
+  }
+  try {
+    set.name = name;
+    if (input.layout) {
+      const { columns, gapX = 16, gapY = 16, padding = 24 } = input.layout;
+      const ordered = input.componentIds.every((id) => set.children.some((child) => child.id === id))
+        ? input.componentIds.map((id) => set.children.find((child) => child.id === id))
+        : [...set.children];
+      const columnWidths = [];
+      const rowHeights = [];
+      ordered.forEach((child, index) => {
+        const column = index % columns;
+        const row = Math.floor(index / columns);
+        columnWidths[column] = Math.max(columnWidths[column] ?? 0, child.width);
+        rowHeights[row] = Math.max(rowHeights[row] ?? 0, child.height);
+      });
+      const columnOffsets = columnWidths.map((_, column) => padding + columnWidths.slice(0, column).reduce((sum, width) => sum + width + gapX, 0));
+      const rowOffsets = rowHeights.map((_, row) => padding + rowHeights.slice(0, row).reduce((sum, height) => sum + height + gapY, 0));
+      ordered.forEach((child, index) => {
+        child.x = columnOffsets[index % columns];
+        child.y = rowOffsets[Math.floor(index / columns)];
+      });
+      const width = padding * 2 + columnWidths.reduce((sum, value) => sum + value, 0) + gapX * Math.max(0, columnWidths.length - 1);
+      const height = padding * 2 + rowHeights.reduce((sum, value) => sum + value, 0) + gapY * Math.max(0, rowHeights.length - 1);
+      set.resize(width, height);
+      set.fills = [solidPaint("#FFFFFF")];
+    }
+    focus(set);
+    const propertyValues = {};
+    for (const key of propertyKeys) propertyValues[key] = [...new Set(parsed.map(({ properties }) => properties.get(key)))];
+    return {
+      createdNodeIds: [set.id],
+      mutatedNodeIds: [set.id, ...input.componentIds],
+      componentSet: serializeNode(set),
+      propertyNames: propertyKeys,
+      properties: propertyValues,
+      variants: parsed.map(({ component, properties }) => ({ id: component.id, name: component.name, properties: Object.fromEntries(properties) })),
+    };
+  } catch (error) {
+    const failure = new Error(`The variant set ${set.id} was created but setup or reporting failed: ${errorMessage(error)}`);
+    failure.createdNodeIds = [set.id];
+    failure.mutatedNodeIds = [set.id, ...input.componentIds];
+    throw failure;
+  }
+}
+
+function componentPropertyBaseName(key) {
+  const index = key.lastIndexOf("#");
+  return index >= 0 ? key.slice(0, index) : key;
+}
+
+function isInside(node, ancestor) {
+  for (let current = node.parent; current; current = current.parent) if (current.id === ancestor.id) return true;
+  return false;
+}
+
+async function componentProperties(input) {
+  const fail = (message) => { throw new Error(`No component properties were changed: ${message}`); };
+  const target = sceneNode(input.nodeId);
+  if (target.type !== "COMPONENT" && target.type !== "COMPONENT_SET") fail(`${target.name} (${target.id}) is ${target.type}; use a component or component set.`);
+  if (target.type === "COMPONENT" && target.parent?.type === "COMPONENT_SET") fail(`${target.name} is a variant; add properties to its component set (${target.parent.id}).`);
+  const add = input.add ?? [];
+  const edit = input.edit ?? [];
+  const references = input.references ?? [];
+  if (add.length + edit.length + references.length === 0) fail("supply add, edit or references.");
+
+  const definitions = target.componentPropertyDefinitions ?? {};
+  const keysByBase = (base) => Object.keys(definitions).filter((key) => key === base || componentPropertyBaseName(key) === base);
+  const addedNames = new Set();
+  const addTypes = new Map();
+  for (const spec of add) {
+    const where = `Property "${spec.name}"`;
+    if (!spec.name || !spec.name.trim()) fail("a property name is blank.");
+    if (addedNames.has(spec.name)) fail(`${where} appears more than once.`);
+    addedNames.add(spec.name);
+    if (keysByBase(spec.name).length) fail(`${where} already exists on ${target.name}.`);
+    if (spec.preferredValues !== undefined && spec.type !== "INSTANCE_SWAP") fail(`${where}: only swaps accept preferred values.`);
+    if (spec.type === "TEXT") { if (typeof spec.defaultValue !== "string") fail(`${where}: ${spec.type} properties need a string defaultValue.`); }
+    else if (spec.type === "BOOLEAN") { if (typeof spec.defaultValue !== "boolean") fail(`${where}: BOOLEAN properties need a true/false defaultValue.`); }
+    else if (spec.type === "INSTANCE_SWAP") {
+      if (typeof spec.defaultValue !== "string") fail(`${where}: INSTANCE_SWAP properties need a component node ID as defaultValue.`);
+      const swapTarget = await figma.getNodeByIdAsync(spec.defaultValue);
+      if (swapTarget?.type !== "COMPONENT") fail(`${where}: defaultValue ${spec.defaultValue} is not a component in this file.`);
+    } else fail(`${where}: unsupported type "${spec.type}".`);
+    addTypes.set(spec.name, spec.type);
+  }
+  const editTargets = [];
+  for (const spec of edit) {
+    const keys = keysByBase(spec.propertyName);
+    if (keys.length === 0) fail(`cannot edit "${spec.propertyName}": it does not exist on ${target.name}.`);
+    if (keys.length > 1) fail(`"${spec.propertyName}" is ambiguous (${keys.join(", ")}); pass the full property key.`);
+    if (spec.newName === undefined && spec.defaultValue === undefined && spec.preferredValues === undefined) fail(`edit of "${spec.propertyName}" changes nothing.`);
+    const key = keys[0];
+    const type = definitions[key].type;
+    if (editTargets.some((entry) => entry.key === key)) fail(`${key} is edited more than once.`);
+    if (!["TEXT", "BOOLEAN", "INSTANCE_SWAP", "VARIANT"].includes(type)) fail(`Unsupported property type ${type}.`);
+    if (spec.preferredValues !== undefined && type !== "INSTANCE_SWAP") fail(`${key}: only swaps accept preferred values.`);
+    if (spec.defaultValue !== undefined) {
+      if (type === "VARIANT") fail(`${key}: VARIANT properties support renaming only.`);
+      if (typeof spec.defaultValue !== (type === "BOOLEAN" ? "boolean" : "string")) fail(`${key}: invalid default for ${type}.`);
+      if (type === "INSTANCE_SWAP" && (await figma.getNodeByIdAsync(spec.defaultValue))?.type !== "COMPONENT") fail(`${key}: a swap requires a component ID.`);
+    }
+    editTargets.push({ key, spec });
+  }
+
+  const referencePairs = { characters: ["TEXT", "TEXT"], visible: ["BOOLEAN", undefined], mainComponent: ["INSTANCE_SWAP", "INSTANCE"] };
+  const linkedFields = new Set();
+  const resolvedReferences = references.map((reference) => {
+    const where = `Reference ${reference.layerId}.${reference.property}`;
+    if (linkedFields.has(where)) fail(`${where} appears more than once.`);
+    linkedFields.add(where);
+    const pair = referencePairs[reference.property];
+    if (!pair) fail(`${where}: property must be characters, visible or mainComponent.`);
+    let layer;
+    try { layer = sceneNode(reference.layerId); }
+    catch (error) { fail(`${where}: layer ${reference.layerId} was not found on the current page (${errorMessage(error)})`); }
+    if (!isInside(layer, target)) fail(`${where}: ${layer.name} is not inside ${target.name}.`);
+    if (pair[1] && layer.type !== pair[1]) fail(`${where}: ${reference.property} needs a ${pair[1]} layer but ${layer.name} is ${layer.type}.`);
+    let propertyType;
+    let key;
+    if (addedNames.has(reference.propertyName)) {
+      propertyType = addTypes.get(reference.propertyName);
+      key = { added: reference.propertyName };
+    } else {
+      const keys = keysByBase(reference.propertyName);
+      if (keys.length === 0) fail(`${where}: property "${reference.propertyName}" is neither being added nor already defined.`);
+      if (keys.length > 1) fail(`${where}: property "${reference.propertyName}" is ambiguous (${keys.join(", ")}).`);
+      propertyType = definitions[keys[0]].type;
+      key = { existing: keys[0] };
+    }
+    if (propertyType !== pair[0]) fail(`${where}: ${reference.property} links to a ${pair[0]} property, but "${reference.propertyName}" is ${propertyType}.`);
+    return { layer, property: reference.property, key };
+  });
+
+  const addedKeys = [];
+  const editedProperties = [];
+  const touchedReferences = [];
+  const keyByAddedName = new Map();
+  const keyAfterEdit = new Map();
+  const referenceKey = (reference) => reference.key.added !== undefined ? keyByAddedName.get(reference.key.added) : (keyAfterEdit.get(reference.key.existing) ?? reference.key.existing);
+  try {
+    for (const spec of add) {
+      const options = spec.preferredValues ? { preferredValues: spec.preferredValues } : undefined;
+      const key = options ? target.addComponentProperty(spec.name, spec.type, spec.defaultValue, options) : target.addComponentProperty(spec.name, spec.type, spec.defaultValue);
+      addedKeys.push(key);
+      keyByAddedName.set(spec.name, key);
+    }
+    for (const { key, spec } of editTargets) {
+      const previous = target.componentPropertyDefinitions[key];
+      const restore = {};
+      if (spec.newName !== undefined) restore.name = previous.type === "VARIANT" ? key : componentPropertyBaseName(key);
+      if (spec.defaultValue !== undefined) restore.defaultValue = previous.boundVariables?.defaultValue ?? previous.defaultValue;
+      if (spec.preferredValues !== undefined) restore.preferredValues = previous.preferredValues ?? [];
+      const prior = { key, currentKey: key, restore };
+      editedProperties.push(prior);
+      const values = {};
+      if (spec.newName !== undefined) values.name = spec.newName;
+      if (spec.defaultValue !== undefined) values.defaultValue = spec.defaultValue;
+      if (spec.preferredValues !== undefined) values.preferredValues = spec.preferredValues;
+      prior.currentKey = target.editComponentProperty(key, values);
+      keyAfterEdit.set(key, prior.currentKey);
+    }
+    for (const reference of resolvedReferences) {
+      const key = referenceKey(reference);
+      touchedReferences.push({ layer: reference.layer, previous: { ...(reference.layer.componentPropertyReferences ?? {}) } });
+      reference.layer.componentPropertyReferences = { ...(reference.layer.componentPropertyReferences ?? {}), [reference.property]: key };
+    }
+  } catch (error) {
+    const uncertain = [];
+    for (const touched of touchedReferences.reverse()) {
+      try { touched.layer.componentPropertyReferences = touched.previous; } catch (_) { uncertain.push(touched.layer.id); }
+    }
+    for (const key of addedKeys.reverse()) {
+      try { target.deleteComponentProperty(key); } catch (_) { uncertain.push(key); }
+    }
+    for (const edited of editedProperties.reverse()) {
+      try {
+        const restoredKey = target.editComponentProperty(edited.currentKey, edited.restore);
+        if (restoredKey !== edited.key) uncertain.push(`${edited.key} now ${restoredKey}`);
+      } catch (_) { uncertain.push(edited.currentKey); }
+    }
+    if (uncertain.length) throw new Error(`${errorMessage(error)}. Inspect component ${target.id} before retrying. Recovery uncertain for ${uncertain.join(", ")}.`);
+    throw error;
+  }
+  focus(target);
+  return {
+    mutatedNodeIds: [target.id, ...new Set(resolvedReferences.map((reference) => reference.layer.id))],
+    added: add.map((spec) => ({ name: spec.name, type: spec.type, key: keyByAddedName.get(spec.name) })),
+    edited: editTargets.map(({ key, spec }) => ({ key: keyAfterEdit.get(key) ?? key, ...(spec.newName !== undefined ? { newName: spec.newName } : {}) })),
+    references: resolvedReferences.map((reference) => ({ layerId: reference.layer.id, property: reference.property, propertyKey: referenceKey(reference) })),
+    componentPropertyDefinitions: cloneValue(target.componentPropertyDefinitions ?? {}),
+  };
+}
+
+// ---- Instance properties, unbinding and component keys ---------------------
+
+async function setInstanceProperties(input) {
+  const fail = (message) => { throw new Error(`No instance properties were changed: ${message}`); };
+  if (input.items.length === 0) fail("supply at least one item.");
+  if (input.items.length > 100) fail("at most 100 instances can be changed per call.");
+  const seen = new Set();
+  const plan = [];
+  for (const item of input.items) {
+    if (seen.has(item.nodeId)) fail(`instance ${item.nodeId} appears more than once.`);
+    seen.add(item.nodeId);
+    let instance;
+    try { instance = sceneNode(item.nodeId); }
+    catch (error) { fail(`node ${item.nodeId} was not found as a scene node on the current page (${errorMessage(error)})`); }
+    if (instance.type !== "INSTANCE") fail(`${instance.name} (${item.nodeId}) is ${instance.type}, not an INSTANCE.`);
+    const exposed = instance.componentProperties ?? {};
+    const main = typeof instance.getMainComponentAsync === "function" ? await instance.getMainComponentAsync() : null;
+    const definitions = main ? propertyOwner(main).componentPropertyDefinitions ?? {} : {};
+    const requested = Object.entries(item.properties ?? {});
+    if (requested.length === 0) fail(`instance ${item.nodeId} has no properties to set.`);
+    const resolved = {};
+    const previous = {};
+    for (const [name, value] of requested) {
+      const where = `${instance.name} (${item.nodeId}) property "${name}"`;
+      let keys = Object.keys(exposed).filter((key) => key === name);
+      if (keys.length === 0) keys = Object.keys(exposed).filter((key) => componentPropertyBaseName(key) === name);
+      if (keys.length === 0) keys = Object.keys(exposed).filter((key) => exposed[key].type === "VARIANT" && key.toLowerCase() === name.toLowerCase());
+      if (keys.length === 0) fail(`${where} is not exposed on this instance. Exposed: ${Object.keys(exposed).join(", ") || "none"}.`);
+      if (keys.length > 1) fail(`${where} is ambiguous (${keys.join(", ")}); pass the full key.`);
+      const key = keys[0];
+      if (key in resolved) fail(`${where} is given twice.`);
+      const type = exposed[key].type;
+      if (!["TEXT", "BOOLEAN", "INSTANCE_SWAP", "VARIANT"].includes(type)) fail(`${where} has unsupported type ${type}.`);
+      if ((type === "TEXT" || type === "VARIANT" || type === "INSTANCE_SWAP") && typeof value !== "string") fail(`${where} is ${type} and needs a string.`);
+      if (type === "BOOLEAN" && typeof value !== "boolean") fail(`${where} is BOOLEAN and needs true or false.`);
+      if (type === "VARIANT") {
+        const options = definitions[key]?.variantOptions;
+        if (Array.isArray(options) && !options.includes(value)) fail(`${where} has no option "${value}". Options: ${options.join(", ")}.`);
+      }
+      if (type === "INSTANCE_SWAP") {
+        const target = await figma.getNodeByIdAsync(value);
+        if (!target || target.type !== "COMPONENT") fail(`${where}: ${value} is not a component ID. Use a variant's own component ID, from figma_get_component_keys.`);
+      }
+      resolved[key] = value;
+      previous[key] = exposed[key].boundVariables?.value ?? exposed[key].value;
+    }
+    plan.push({ instance, resolved, previous });
+  }
+  const applied = [];
+  try {
+    for (const entry of plan) {
+      applied.push(entry);
+      entry.instance.setProperties(entry.resolved);
+    }
+  } catch (error) {
+    const uncertain = [];
+    for (const entry of applied.reverse()) {
+      try {
+        entry.instance.setProperties(entry.previous);
+        const actual = entry.instance.componentProperties;
+        for (const [key, value] of Object.entries(entry.previous)) {
+          const binding = actual[key]?.boundVariables?.value;
+          if (typeof value === "object" ? binding?.id !== value.id : binding || actual[key]?.value !== value) uncertain.push(`${entry.instance.id}.${key}`);
+        }
+      } catch (_) { uncertain.push(entry.instance.id); }
+    }
+    if (uncertain.length) throw new Error(`${errorMessage(error)}. Inspect these instance properties before retrying: ${uncertain.join(", ")}.`);
+    throw error;
+  }
+  return {
+    mutatedNodeIds: plan.map((entry) => entry.instance.id),
+    updatedCount: plan.length,
+    items: plan.map((entry) => ({ nodeId: entry.instance.id, applied: entry.resolved, previous: entry.previous, componentProperties: cloneValue(entry.instance.componentProperties ?? {}) })),
+  };
+}
+
+async function unbindVariables(input) {
+  const fail = (message) => { throw new Error(`No variables were unbound: ${message}`); };
+  if (input.bindings.length === 0) fail("supply at least one binding.");
+  if (input.bindings.length > 200) fail("at most 200 bindings can be removed per call.");
+  const seen = new Set();
+  const loadedText = new Set();
+  const plan = [];
+  for (const binding of input.bindings) {
+    const field = binding.field;
+    const paintIndex = binding.paintIndex ?? 0;
+    const where = `Binding ${binding.nodeId}.${field}`;
+    if (!(field in boundVariableTypes)) fail(`${where}: "${field}" is not a bindable field.`);
+    const key = `${binding.nodeId}\u0000${field}\u0000${field === "fills" || field === "strokes" ? paintIndex : 0}`;
+    if (seen.has(key)) fail(`${where} appears more than once.`);
+    seen.add(key);
+    let node;
+    try { node = sceneNode(binding.nodeId); }
+    catch (error) { fail(`${where}: node ${binding.nodeId} was not found as a scene node on the current page (${errorMessage(error)})`); }
+    if (field === "fills" || field === "strokes") {
+      const paints = node[field];
+      if (paints === figma.mixed || !Array.isArray(paints) || !paints[paintIndex]) fail(`${where}: ${node.name} has no ${field} at paintIndex ${paintIndex}.`);
+      if (!paints[paintIndex].boundVariables?.color) fail(`${where}: ${field}[${paintIndex}] has no variable bound.`);
+      plan.push({ node, field, paintIndex, paints: cloneValue(paints) });
+    } else {
+      const fields = field === "cornerRadius" ? boundCornerFields : [field];
+      const bound = fields.filter((target) => boundVariableId(node, target));
+      if (bound.length === 0) fail(`${where}: ${node.name} has no variable bound to ${field}.`);
+      if (node.type === "TEXT" && boundTextFields.has(field)) {
+        const binding = node.boundVariables?.[field];
+        if (node[field] === figma.mixed || (Array.isArray(binding) && binding.length > 1)) fail(`${where}: mixed text bindings require range-aware editing.`);
+        if (!loadedText.has(node.id)) {
+          await loadCurrentTextFonts(node);
+          loadedText.add(node.id);
+        }
+      }
+      plan.push({ node, field, targets: bound.map((target) => ({ field: target, previousId: boundVariableId(node, target), value: node[target] })) });
+    }
+  }
+  const done = [];
+  try {
+    for (const step of plan) {
+      done.push(step);
+      if (step.paints) {
+        const next = cloneValue(step.node[step.field]);
+        const paint = next[step.paintIndex];
+        delete paint.boundVariables.color;
+        if (Object.keys(paint.boundVariables).length === 0) delete paint.boundVariables;
+        step.node[step.field] = next;
+      } else {
+        for (const target of step.targets) {
+          step.node.setBoundVariable(target.field, null);
+          // Reassigning characters can erase range styling even if the text looks identical.
+          if (target.field === "characters") {
+            if (step.node.characters !== target.value) throw new Error(`Unbinding text changed the characters on ${step.node.id}.`);
+          } else if (target.value !== undefined && target.value !== figma.mixed && step.node[target.field] !== target.value) {
+            if (target.field === "width" || target.field === "height") step.node.resize(target.field === "width" ? target.value : step.node.width, target.field === "height" ? target.value : step.node.height);
+            else step.node[target.field] = target.value;
+          }
+        }
+      }
+    }
+  } catch (error) {
+    const uncertain = [];
+    for (const step of done.reverse()) {
+      try {
+        if (step.paints) step.node[step.field] = step.paints;
+        else for (const target of step.targets) {
+          const variable = await figma.variables.getVariableByIdAsync(target.previousId);
+          if (!variable) throw new Error("Missing previous variable.");
+          step.node.setBoundVariable(target.field, variable);
+        }
+      } catch (_) { uncertain.push(`${step.node.id}.${step.field}`); }
+    }
+    if (uncertain.length) throw new Error(`${errorMessage(error)}. Inspect these bindings before retrying: ${uncertain.join(", ")}.`);
+    throw error;
+  }
+  return {
+    mutatedNodeIds: [...new Set(plan.map((step) => step.node.id))],
+    unboundCount: plan.length,
+    unbound: plan.map((step) => ({ nodeId: step.node.id, field: step.field, ...(step.paints ? { paintIndex: step.paintIndex } : {}) })),
+  };
+}
+
+function componentKeyEntry(node) {
+  if (node.type === "COMPONENT_SET") {
+    return {
+      id: node.id, key: node.key || null, name: node.name, type: node.type, description: node.description || "",
+      variants: variantComponents(node).map((variant) => ({ id: variant.id, key: variant.key || null, name: variant.name, variantProperties: cloneValue(variant.variantProperties ?? {}) })),
+      preferredValue: { type: "COMPONENT_SET", key: node.key || null },
+    };
+  }
+  return {
+    id: node.id, key: node.key || null, name: node.name, type: node.type, description: node.description || "",
+    ...(node.parent?.type === "COMPONENT_SET" ? { componentSet: { id: node.parent.id, key: node.parent.key || null, name: node.parent.name }, variantProperties: cloneValue(node.variantProperties ?? {}) } : {}),
+    preferredValue: { type: "COMPONENT", key: node.key || null },
+  };
+}
+
+async function getComponentKeys(input) {
+  const fail = (message) => { throw new Error(`No component keys were returned: ${message}`); };
+  const ids = input.ids ?? [];
+  if (ids.length === 0 && !input.namePrefix) fail("supply ids or namePrefix.");
+  if (ids.length > 100) fail("at most 100 ids can be looked up per call.");
+  const entries = [];
+  const seen = new Set();
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const node = await figma.getNodeByIdAsync(id);
+    if (!node) fail(`${id} was not found.`);
+    if (node.type !== "COMPONENT" && node.type !== "COMPONENT_SET") fail(`${node.name} (${id}) is ${node.type}, not a component or component set.`);
+    entries.push(componentKeyEntry(node));
+  }
+  let truncated = false;
+  if (input.namePrefix) {
+    await figma.loadAllPagesAsync();
+    const prefix = input.namePrefix.toLowerCase();
+    const matches = figma.root.findAllWithCriteria({ types: ["COMPONENT", "COMPONENT_SET"] })
+      .filter((node) => !node.remote && node.parent?.type !== "COMPONENT_SET" && node.name.toLowerCase().startsWith(prefix) && !seen.has(node.id));
+    const limit = input.limit ?? 100;
+    truncated = matches.length > limit;
+    for (const node of matches.slice(0, limit)) entries.push(componentKeyEntry(node));
+  }
+  return { count: entries.length, truncated, components: entries };
+}
+
+// ---- SVG file import -------------------------------------------------------
+// The server screens source markup. A single dimension preserves the native ratio.
+
+function resizeSvg(node, { width, height }) {
+  if (width === undefined && height === undefined) return;
+  const ratio = node.width / node.height;
+  const w = width ?? height * ratio;
+  const h = height ?? width / ratio;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) throw new Error("SVG dimensions must be finite and positive.");
+  node.resize(w, h);
+}
+
+function importSvgFiles(input) {
+  const fail = (message) => { throw new Error(`No SVG files were imported: ${message}`); };
+  if (input.files.length === 0) fail("supply at least one file.");
+  if (input.files.length > 100) fail("at most 100 files can be imported per call.");
+  for (const file of input.files) {
+    const label = file.name || file.sourcePath || "SVG";
+    if (typeof file.svg !== "string" || !/<svg[\s>]/i.test(file.svg)) fail(`${label} has no <svg> markup.`);
+    if (!file.name || !String(file.name).trim()) fail("a file has no name.");
+    for (const dimension of ["width", "height"]) if (file[dimension] !== undefined && !(file[dimension] > 0)) fail(`${label}: ${dimension} must be positive.`);
+    if (file.parentId) {
+      let parent;
+      try { parent = pageNode(file.parentId); } catch (error) { fail(`${label}: ${errorMessage(error)}`); }
+      if (!("appendChild" in parent)) fail(`${label}: the supplied parent cannot contain children.`);
+    }
+  }
+  const created = [];
+  const results = [];
+  try {
+    for (const file of input.files) {
+      const node = figma.createNodeFromSvg(file.svg);
+      created.push(node);
+      node.name = file.name;
+      appendToParent(node, file.parentId);
+      resizeSvg(node, file);
+      if (file.x !== undefined) node.x = file.x;
+      if (file.y !== undefined) node.y = file.y;
+      results.push({ name: file.name, ...(file.sourcePath ? { sourcePath: file.sourcePath } : {}), createdNodeIds: [node.id], node: serializeNode(node) });
+    }
+    figma.currentPage.selection = created;
+    figma.viewport.scrollAndZoomIntoView(created);
+  } catch (error) {
+    const uncertain = [];
+    for (const node of created) {
+      const id = node.id;
+      try {
+        if (!node.removed) node.remove();
+        if (!node.removed) uncertain.push(id);
+      } catch (_) { uncertain.push(id); }
+    }
+    if (uncertain.length) throw new Error(`${errorMessage(error)}. SVG cleanup incomplete. Inspect ${uncertain.join(", ")} before retrying.`);
+    throw new Error(`${errorMessage(error)} (Removed the ${created.length} SVG import${created.length === 1 ? "" : "s"} created by this call.)`);
+  }
+  return { createdNodeIds: created.map((node) => node.id), importedCount: created.length, files: results };
+}
+
+// ---- Descriptions ----------------------------------------------------------
+
+async function describeTarget(id) {
+  if (id.startsWith("VariableID:")) {
+    const variable = await figma.variables.getVariableByIdAsync(id);
+    return variable ? { kind: "variable", target: variable } : null;
+  }
+  if (id.startsWith("S:")) {
+    const style = await figma.getStyleByIdAsync(id);
+    return style ? { kind: "style", target: style } : null;
+  }
+  const node = await figma.getNodeByIdAsync(id);
+  return node ? { kind: "node", target: node } : null;
+}
+
+async function setDescription(input) {
+  const fail = (message) => { throw new Error(`No descriptions were changed: ${message}`); };
+  if (input.items.length === 0) fail("supply at least one item.");
+  if (input.items.length > 100) fail("at most 100 items can be changed per call.");
+  const seen = new Set();
+  const plan = [];
+  for (const item of input.items) {
+    if (seen.has(item.id)) fail(`${item.id} appears more than once.`);
+    seen.add(item.id);
+    if (typeof item.description !== "string") fail(`${item.id} needs a description string.`);
+    const found = await describeTarget(item.id);
+    if (!found) fail(`${item.id} was not found.`);
+    if (found.kind === "node" && found.target.type !== "COMPONENT" && found.target.type !== "COMPONENT_SET") fail(`${found.target.name} (${item.id}) is ${found.target.type}; only components and component sets carry descriptions.`);
+    plan.push({ ...found, id: item.id, description: item.description, descriptionMarkdown: item.descriptionMarkdown });
+  }
+  const applied = [];
+  try {
+    for (const entry of plan) {
+      applied.push({ target: entry.target, description: entry.target.description, descriptionMarkdown: entry.target.descriptionMarkdown });
+      entry.target.description = entry.description;
+      if (entry.descriptionMarkdown !== undefined && "descriptionMarkdown" in entry.target) entry.target.descriptionMarkdown = entry.descriptionMarkdown;
+    }
+  } catch (error) {
+    for (const previous of applied.reverse()) {
+      try {
+        previous.target.description = previous.description;
+        if (previous.descriptionMarkdown !== undefined) previous.target.descriptionMarkdown = previous.descriptionMarkdown;
+      } catch (_) {}
+    }
+    throw error;
+  }
+  return {
+    mutatedNodeIds: plan.filter((entry) => entry.kind === "node").map((entry) => entry.id),
+    updatedCount: plan.length,
+    updated: plan.map((entry) => ({ id: entry.id, kind: entry.kind, name: entry.target.name, description: entry.description })),
+  };
+}
+
+// ---- Pages -----------------------------------------------------------------
+
+async function createPage(input) {
+  const name = input.name.trim();
+  if (!name) throw new Error("The page name is blank.");
+  if (figma.root.children.some((page) => page.name === name)) throw new Error(`A page named "${name}" already exists. Use figma_navigate_to_page to open it.`);
+  const page = figma.createPage();
+  try {
+    page.name = name;
+    if (input.switchTo) {
+      await figma.setCurrentPageAsync(page);
+      figma.currentPage.selection = [];
+    }
+  } catch (error) {
+    if (!page.removed) page.remove();
+    throw error;
+  }
+  return { createdNodeIds: [page.id], page: { id: page.id, name: page.name, isCurrent: page.id === figma.currentPage.id }, switched: Boolean(input.switchTo) };
+}
+
+// ---- Layout ----------------------------------------------------------------
+
+const layoutDirections = { horizontal: "HORIZONTAL", vertical: "VERTICAL", none: "NONE" };
+
+function parentAutoLayout(node) {
+  const parent = node.parent;
+  return Boolean(parent && parent.type !== "PAGE" && parent.type !== "DOCUMENT" && parent.layoutMode && parent.layoutMode !== "NONE");
+}
+
+function paddingSides(input) {
+  const sides = {};
+  if (typeof input.padding === "number") for (const side of ["top", "right", "bottom", "left"]) sides[side] = input.padding;
+  else if (input.padding && typeof input.padding === "object") for (const side of ["top", "right", "bottom", "left"]) if (input.padding[side] !== undefined) sides[side] = input.padding[side];
+  for (const side of ["Top", "Right", "Bottom", "Left"]) if (input[`padding${side}`] !== undefined) sides[side.toLowerCase()] = input[`padding${side}`];
+  return sides;
+}
+
+// Builds the ordered list of [property, value] writes for a node, or throws before anything is written.
+function layoutPlan(node, input) {
+  const has = (key) => input[key] !== undefined;
+  const plan = [];
+  const sides = paddingSides(input);
+  const containerKeys = ["primaryAxisSizing", "counterAxisSizing", "primaryAxisAlign", "counterAxisAlign", "itemSpacing", "counterAxisSpacing", "wrap", "strokesIncludedInLayout"];
+  const containerRequested = has("direction") || Object.keys(sides).length > 0 || containerKeys.some(has);
+  let layoutMode = node.layoutMode;
+  if (has("direction")) {
+    if (!compatibleAutoLayoutNode(node)) throw new Error(`Direction needs a frame, component, component set or instance; ${node.name} is ${node.type}.`);
+    layoutMode = layoutDirections[input.direction];
+    if (!layoutMode) throw new Error(`Unknown direction "${input.direction}".`);
+    plan.push(["layoutMode", layoutMode]);
+  }
+  const needsAutoLayout = Object.keys(sides).length > 0 || containerKeys.some(has);
+  if (needsAutoLayout) {
+    if (!compatibleAutoLayoutNode(node)) throw new Error(`Container layout fields need a frame, component, component set or instance; ${node.name} is ${node.type}.`);
+    if (!layoutMode || layoutMode === "NONE") throw new Error(`Container layout fields need auto-layout; set direction to horizontal or vertical (${node.name} currently has none).`);
+  }
+  if (has("wrap")) {
+    if (layoutMode !== "HORIZONTAL") throw new Error("Wrapping needs a horizontal auto-layout.");
+    plan.push(["layoutWrap", input.wrap ? "WRAP" : "NO_WRAP"]);
+  }
+  if (has("itemSpacing")) plan.push(["itemSpacing", input.itemSpacing]);
+  if (has("counterAxisSpacing")) {
+    const wrapping = has("wrap") ? input.wrap : node.layoutWrap === "WRAP";
+    if (!wrapping) throw new Error("counterAxisSpacing needs wrap to be enabled.");
+    plan.push(["counterAxisSpacing", input.counterAxisSpacing]);
+  }
+  for (const side of ["top", "right", "bottom", "left"]) if (sides[side] !== undefined) plan.push([`padding${side[0].toUpperCase()}${side.slice(1)}`, sides[side]]);
+  if (has("primaryAxisAlign")) plan.push(["primaryAxisAlignItems", input.primaryAxisAlign]);
+  if (has("counterAxisAlign")) {
+    if (input.counterAxisAlign === "BASELINE" && layoutMode !== "HORIZONTAL") throw new Error("BASELINE counter-axis alignment needs a horizontal auto-layout.");
+    plan.push(["counterAxisAlignItems", input.counterAxisAlign]);
+  }
+  if (has("strokesIncludedInLayout")) plan.push(["strokesIncludedInLayout", input.strokesIncludedInLayout]);
+
+  const inAutoLayout = parentAutoLayout(node);
+  const axisSizing = { layoutSizingHorizontal: undefined, layoutSizingVertical: undefined };
+  const sizeAxis = (axis, value) => {
+    if (!["FIXED", "HUG", "FILL"].includes(value)) throw new Error(`Unknown sizing "${value}".`);
+    const horizontal = (axis === "primary") === (layoutMode === "HORIZONTAL");
+    if (inAutoLayout) {
+      const property = horizontal ? "layoutSizingHorizontal" : "layoutSizingVertical";
+      axisSizing[property] = value;
+      plan.push([property, value]);
+    } else {
+      if (value === "FILL") throw new Error("FILL sizing needs a parent that uses auto-layout.");
+      plan.push([axis === "primary" ? "primaryAxisSizingMode" : "counterAxisSizingMode", value === "HUG" ? "AUTO" : "FIXED"]);
+    }
+  };
+  if (has("primaryAxisSizing")) sizeAxis("primary", input.primaryAxisSizing);
+  if (has("counterAxisSizing")) sizeAxis("counter", input.counterAxisSizing);
+
+  for (const property of ["layoutSizingHorizontal", "layoutSizingVertical"]) {
+    if (!has(property)) continue;
+    if (axisSizing[property] !== undefined) throw new Error(`${property} conflicts with primaryAxisSizing/counterAxisSizing for the same axis; supply one.`);
+    const value = input[property];
+    if (value === "FILL" && !inAutoLayout) throw new Error("FILL sizing needs a parent that uses auto-layout.");
+    if (value === "HUG" && node.type !== "TEXT" && !(compatibleAutoLayoutNode(node) && layoutMode && layoutMode !== "NONE")) throw new Error("HUG sizing needs a text layer or an auto-layout frame.");
+    plan.push([property, value]);
+  }
+  for (const property of ["layoutPositioning", "layoutGrow", "layoutAlign"]) {
+    if (!has(property)) continue;
+    if (!inAutoLayout) throw new Error(`${property} needs the node to sit inside an auto-layout frame.`);
+    plan.push([property, input[property]]);
+  }
+  if (plan.length === 0 && !containerRequested) throw new Error("Supply at least one layout field to change.");
+  return plan;
+}
+
+function applyAssignments(node, plan) {
+  const applied = [];
+  try {
+    for (const [property, value] of plan) {
+      applied.push([property, node[property]]);
+      node[property] = value;
+    }
+  } catch (error) {
+    for (const [property, previous] of applied.reverse()) { try { node[property] = previous; } catch (_) {} }
+    throw error;
+  }
+}
+
+function layoutTargetNode(nodeId) {
+  if (nodeId) return sceneNode(nodeId);
+  if (figma.currentPage.selection.length !== 1) throw new Error("Select exactly one node, or provide its node ID.");
+  return figma.currentPage.selection[0];
+}
+
+function setLayout(input) {
+  const node = layoutTargetNode(input.nodeId);
+  const plan = layoutPlan(node, input);
+  let applied = false;
+  try {
+    applyAssignments(node, plan);
+    applied = true;
+    focus(node);
+    return layoutResult(node, plan);
+  } catch (error) {
+    const failure = new Error(`${errorMessage(error)}. Inspect layout on ${node.id} before retrying.`);
+    if (applied) failure.mutatedNodeIds = [node.id];
+    else failure.uncertainNodeIds = [node.id];
+    throw failure;
+  }
+}
+
+function layoutResult(node, plan) {
+  return {
+    mutatedNodeIds: [node.id],
+    changed: Object.fromEntries(plan.map(([property, value]) => [property, value])),
+    node: serializeNode(node),
+    layout: {
+      layoutMode: node.layoutMode,
+      itemSpacing: node.itemSpacing,
+      padding: "paddingTop" in node ? { top: node.paddingTop, right: node.paddingRight, bottom: node.paddingBottom, left: node.paddingLeft } : undefined,
+      primaryAxisSizingMode: node.primaryAxisSizingMode,
+      counterAxisSizingMode: node.counterAxisSizingMode,
+      primaryAxisAlignItems: node.primaryAxisAlignItems,
+      counterAxisAlignItems: node.counterAxisAlignItems,
+      layoutWrap: node.layoutWrap,
+      layoutSizingHorizontal: node.layoutSizingHorizontal,
+      layoutSizingVertical: node.layoutSizingVertical,
+    },
+  };
+}
+
+const extraFrameLayoutFields = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "primaryAxisSizing", "counterAxisSizing", "primaryAxisAlign", "counterAxisAlign"];
+
+function extraFrameLayout(input) {
+  const extras = {};
+  for (const key of extraFrameLayoutFields) if (input[key] !== undefined) extras[key] = input[key];
+  return extras;
+}
+
+// Fixed action surface; adding a new operation requires an explicit schema and
+// reference mapping. This dispatches native handlers, never user-supplied code.
+const orderedBatchActions = {
+  createFrame: { fields: ["parentId"], outputs: () => 1 },
+  renameNodes: { items: "renames", fields: ["nodeId"], outputs: () => 0 },
+  setLayout: { fields: ["nodeId"], outputs: () => 0 },
+  createComponents: { arrays: ["nodeIds"], outputs: (input) => input.nodeIds.length },
+  combineAsVariants: { arrays: ["componentIds"], outputs: () => 1 },
+  createComponentInstance: { fields: ["componentId", "parentId"], outputs: () => 1 },
+};
+
+function mapBatchNodeIds(spec, input, transform) {
+  const next = { ...input };
+  if (spec.items) {
+    if (!Array.isArray(input[spec.items])) throw new Error("Batch step is missing its target list.");
+    next[spec.items] = input[spec.items].map((item) => ({ ...item, nodeId: transform(item.nodeId) }));
+  } else {
+    for (const key of spec.fields ?? []) if (key in input) next[key] = transform(input[key]);
+    for (const key of spec.arrays ?? []) {
+      if (!Array.isArray(input[key])) throw new Error("Batch step is missing its node list.");
+      next[key] = input[key].map(transform);
+    }
+  }
+  return next;
+}
+
+function acceptsBatchSource(action, fieldIndex, source) {
+  if (action === "createComponents") return source === "createFrame";
+  if (action === "combineAsVariants") return source === "createComponents";
+  if (action === "createComponentInstance" && fieldIndex === 0) return source === "createComponents" || source === "combineAsVariants";
+  if (action === "createComponentInstance" || action === "createFrame") return source === "createFrame" || source === "createComponents";
+  return true;
+}
+
+async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
+  const page = figma.currentPage;
+  const generation = bridgeGeneration;
+  const checkInitialPage = () => {
+    if (page.id !== pageId || figma.currentPage.id !== pageId || bridgeGeneration !== generation) {
+      throw new Error("The Figma page or connection changed. Inspect the intended page before continuing.");
+    }
+  };
+  checkInitialPage();
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > 12) throw new Error("Batches require 1 to 12 ordered steps.");
+  const planned = new Map();
+  for (const step of steps) {
+    if (!step || !Object.prototype.hasOwnProperty.call(orderedBatchActions, step.action) || !step.input || typeof step.input !== "object" ||
+      typeof step.id !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(step.id) || planned.has(step.id)) {
+      throw new Error("Invalid batch action, arguments, or step ID; no steps ran.");
+    }
+    const spec = orderedBatchActions[step.action];
+    if (step.action === "createComponentInstance" && (step.input.componentKey !== undefined || step.input.componentId === undefined)) throw new Error("A batch instance requires a local component or set ID.");
+    if (step.action === "setLayout" && step.input.nodeId === undefined) throw new Error("A batch layout action requires an explicit node ID.");
+    if (step.action === "renameNodes" && (!Array.isArray(step.input.renames) || step.input.renames.some((item) => typeof item?.expectedName !== "string"))) {
+      throw new Error("Each batch rename requires expectedName.");
+    }
+    const targets = new Set();
+    mapBatchNodeIds(spec, step.input, (reference) => {
+      const invalid = () => { throw new Error(`Invalid reference in batch step "${step.id}"; no steps ran.`); };
+      let key;
+      if (typeof reference === "string") {
+        if (!reference.trim() || reference !== reference.trim()) invalid();
+        key = "id:" + reference;
+      } else {
+        const source = planned.get(reference?.from);
+        const index = reference?.index === undefined ? 0 : reference.index;
+        if (!source || Object.keys(reference).some((k) => k !== "from" && k !== "index") ||
+          !Number.isInteger(index) || index < 0 || index >= source.count ||
+          !acceptsBatchSource(step.action, targets.size, source.action)) invalid();
+        key = `step:${reference.from}:${index}`;
+      }
+      if (targets.has(key)) throw new Error("A batch action cannot repeat the same target.");
+      targets.add(key);
+      return reference;
+    });
+    planned.set(step.id, { action: step.action, count: spec.outputs(step.input) });
+  }
+
+  let pageChanged = false;
+  const notePageChange = () => { pageChanged = true; };
+  figma.on?.("currentpagechange", notePageChange);
+  const checkContext = () => {
+    checkInitialPage();
+    if (pageChanged) throw new Error("The Figma page changed during the batch. Inspect completed steps before retrying.");
+  };
+  const resultsByStep = new Map();
+  const completed = [];
+  const nodeIds = (ids) => Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
+  try {
+    for (const [index, step] of steps.entries()) {
+      let attempted = false;
+      try {
+        await verifyOwner();
+        checkContext();
+        const spec = orderedBatchActions[step.action];
+        const input = mapBatchNodeIds(spec, step.input, (value) => {
+          const id = value === undefined || typeof value === "string" ? value : resultsByStep.get(value.from)?.[value.index ?? 0];
+          if (value !== undefined && !id) throw new Error("Previous step did not return the referenced node.");
+          if (id) sceneNode(id);
+          return id;
+        });
+        attempted = true;
+        const result = await execute(step.action, input, undefined, async () => {
+          await verifyOwner();
+          checkContext();
+        });
+        const createdNodeIds = nodeIds(result?.createdNodeIds);
+        if (result?.ok === false || createdNodeIds.length !== planned.get(step.id).count || new Set(createdNodeIds).size !== createdNodeIds.length) {
+          const failure = new Error(result?.error || "Figma did not return all expected node IDs.");
+          failure.createdNodeIds = [...new Set(createdNodeIds)];
+          failure.mutatedNodeIds = nodeIds(result?.mutatedNodeIds);
+          throw failure;
+        }
+        resultsByStep.set(step.id, createdNodeIds);
+        completed.push({ id: step.id, action: step.action, createdNodeIds, mutatedNodeIds: nodeIds(result?.mutatedNodeIds) });
+      } catch (error) {
+        return {
+          ok: false, pageId, completed,
+          failed: {
+            id: step.id, action: step.action, error: errorMessage(error), mayHaveChangedCanvas: attempted,
+            createdNodeIds: nodeIds(error?.createdNodeIds), mutatedNodeIds: nodeIds(error?.mutatedNodeIds),
+            uncertainNodeIds: nodeIds(error?.uncertainNodeIds),
+          },
+          unattempted: steps.slice(index + 1).map(({ id, action }) => ({ id, action })),
+          recovery: "Completed edits remain. Read the target page and inspect the failed step before retrying.",
+        };
+      }
+    }
+    return { ok: true, pageId, completed, unattempted: [] };
+  } finally {
+    figma.off?.("currentpagechange", notePageChange);
+  }
+}
+
+async function execute(name, input, reportProgress = async () => {}, checkContext) {
+  if (name === "runBatch") return runBatch(input);
   if (name === "getSelection") {
     return { page: { id: figma.currentPage.id, name: figma.currentPage.name }, selection: figma.currentPage.selection.map(serializeNode) };
   }
@@ -1703,6 +3381,8 @@ async function execute(name, input, reportProgress = async () => {}) {
     return { page: { id: figma.currentPage.id, name: figma.currentPage.name }, selection: nodes.map(serializeNode) };
   }
 
+  if (name === "renameNodes") return renameNodes(input);
+
   if (name === "moveResizeReparent") {
     const node = sceneNode(input.nodeId);
     const parent = input.parentId ? pageNode(input.parentId) : null;
@@ -1789,7 +3469,7 @@ async function execute(name, input, reportProgress = async () => {}) {
 
   if (name === "listDesignSystemAssets") return listDesignSystemAssets(input);
 
-  if (name === "createComponentInstance") return createComponentInstance(input);
+  if (name === "createComponentInstance") return createComponentInstance(input, checkContext);
 
   if (name === "applyDesignStyle") return applyDesignStyle(input);
 
@@ -1807,10 +3487,26 @@ async function execute(name, input, reportProgress = async () => {}) {
   if (name === "duplicateNode") {
     const node = sceneNode(input.nodeId);
     if (!("clone" in node)) throw new Error("The target node cannot be duplicated.");
+    if (input.parentId) {
+      const parent = pageNode(input.parentId);
+      if (!("appendChild" in parent)) throw new Error("The supplied parent cannot contain children.");
+    }
     const duplicate = node.clone();
-    duplicate.name = input.name ?? `${node.name} copy`;
-    duplicate.x += input.offsetX;
-    duplicate.y += input.offsetY;
+    try {
+      duplicate.name = input.name ?? `${node.name} copy`;
+      if (input.parentId) appendToParent(duplicate, input.parentId);
+      if (input.x !== undefined || input.y !== undefined || input.parentId) {
+        // Placed in a chosen parent or at chosen coordinates: x/y are in the parent's space and the offset is not applied.
+        if (input.x !== undefined) duplicate.x = input.x;
+        if (input.y !== undefined) duplicate.y = input.y;
+      } else {
+        duplicate.x += input.offsetX;
+        duplicate.y += input.offsetY;
+      }
+    } catch (error) {
+      if (!duplicate.removed) duplicate.remove();
+      throw error;
+    }
     focus(duplicate);
     return { sourceNodeId: node.id, createdNodeIds: [duplicate.id], node: serializeNode(duplicate) };
   }
@@ -1846,7 +3542,8 @@ async function execute(name, input, reportProgress = async () => {}) {
       node.x = input.x;
       node.y = input.y;
       await applyVisualStyle(node, input);
-      applyAutoLayout(node, { direction: input.layout, itemSpacing: input.itemSpacing, padding: input.padding });
+      if (checkContext) await checkContext();
+      applyAutoLayout(node, { direction: input.layout, itemSpacing: input.itemSpacing, padding: input.padding, ...extraFrameLayout(input) });
       focus(node);
       return { createdNodeIds: [node.id], node: serializeNode(node) };
     } catch (error) {
@@ -1887,9 +3584,7 @@ async function execute(name, input, reportProgress = async () => {}) {
     try {
       node.name = input.name;
       appendToParent(node, input.parentId);
-      if (input.width !== undefined || input.height !== undefined) {
-        node.resize(input.width ?? node.width, input.height ?? node.height);
-      }
+      resizeSvg(node, input);
       node.x = input.x;
       node.y = input.y;
       if (input.opacity !== undefined) node.opacity = input.opacity;
@@ -1955,6 +3650,23 @@ async function execute(name, input, reportProgress = async () => {}) {
       .slice(0, input.limit)
       .map(([family, styles]) => ({ family, styles }));
   }
+
+  if (name === "createVariables") return createVariables(input);
+  if (name === "bindVariables") return bindVariables(input);
+  if (name === "createTextStyles") return createTextStyles(input);
+  if (name === "createEffectStyles") return createEffectStyles(input);
+  if (name === "createPaintStyles") return createPaintStyles(input);
+  if (name === "applyStyles") return applyStyles(input);
+  if (name === "createComponents") return createComponents(input);
+  if (name === "combineAsVariants") return combineAsVariants(input);
+  if (name === "componentProperties") return componentProperties(input);
+  if (name === "createPage") return createPage(input);
+  if (name === "setLayout") return setLayout(input);
+  if (name === "setDescription") return setDescription(input);
+  if (name === "importSvgFiles") return importSvgFiles(input);
+  if (name === "setInstanceProperties") return setInstanceProperties(input);
+  if (name === "unbindVariables") return unbindVariables(input);
+  if (name === "getComponentKeys") return getComponentKeys(input);
 
   if (name === "setAutoLayout") {
     const node = autoLayoutNode(input.nodeId);
