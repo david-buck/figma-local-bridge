@@ -66,7 +66,9 @@ Use `figma_get_component_keys` when configuring preferred swaps; use `noFill` fo
 
 Use `figma_run_batch` when several small, known-safe edits depend on one another. Read `figma_bridge_status` first; copy its `plugin.batchContextId` to `contextId` and confirmed `plugin.pageId` to `pageId`. Both the bridge and plugin need the `ordered-batch-v1` capability. A reconnect requires a new status read.
 
-Give each step a unique ID. In a target or parent field, use an existing page-local ID or `{"from":"earlierStep","index":0}` for the first node created by a compatible earlier step in this call. For example, `createFrame → createComponents → createComponentInstance` creates a linked instance. You can also apply `setLayout` to an explicit node, use `renameNodes` with `expectedName` or group sibling components with `combineAsVariants`. Select variants with `variantProperties`. Instance overrides require exact exposed keys and swaps require literal local component IDs on this page. Limit a batch to 12 steps and 32 direct node writes. No document switches, custom code, library imports or deletion.
+Use `{id, action, input}` for each step. Give it a unique ID and nest its arguments in `input`. In a target or parent field, use an existing page-local ID or `{"from":"earlierStep","index":0}` for the first node created by a compatible earlier step in this call. For example, `createFrame → createComponents → createComponentInstance` creates a linked instance. You can also apply `setLayout` to an explicit node, use `renameNodes` with `expectedName` or group sibling components with `combineAsVariants`. Select variants with `variantProperties`. Instance overrides require exact exposed keys and swaps require literal local component IDs on this page. Limit a batch to 12 steps and 32 direct node writes. No document switches, custom code, library imports or deletion.
+
+When both capability lists include `ordered-batch-v2`, prefer `detail:"summary"` and set `includeIds` to the step IDs needed next. Import one trusted SVG group (up to 100 files, 2 MiB each, 24 MiB total) with `importSvgFiles`, then use `createComponents` with `nodeIds:{"allFrom":"art"}` for import step `art` and ordered names and descriptions. This group has a separate write limit. Use `setInstanceProperties` with exact exposed keys and `expectedComponentId` for a known local main. Check `verifiedCount` on these steps. Inspect only missing evidence, such as visual fidelity or specific component keys. Never replay writes to get IDs.
 
 If it stops, use `completed`, `failed` and `unattempted` to recover. Earlier writes remain and the failed action may have partially applied. Inspect the same page, including `failed.uncertainNodeIds`, before retrying only what's missing. A timeout, disconnect or inconsistent reply after dispatch leaves the outcome unknown. An `undoWarning` means Figma could not confirm the undo boundary. Keep the reported IDs in either case.
 
@@ -85,17 +87,12 @@ Treat the bridge preference store as explicit per-user memory, not automatic lea
 - Do not convert a one-off canvas choice into an ongoing preference. Do not silently infer taste from existing documents, generated layouts, or repeated tool calls.
 - A linked library must already be enabled by the user in the Figma file. If an expected library is unavailable, explain that boundary rather than approximating its assets.
 
-## Delegated copy preparation
+## Delegation and model choice
 
-Use a capable, cost-efficient subagent for copy analysis or source-to-Figma diffing when it will reduce context cost, especially across several pages. Prepare and review the diff before mutations; the lead may capture read-only Figma snapshots first.
-
-- The lead defines the authoritative direction, page scope, source-of-truth order, and any claims or internal notes that must remain unchanged.
-- Give the subagent that task packet, the latest source copy, and a compact Figma copy snapshot with frame IDs and text-node IDs. Escalate ambiguous hierarchy, compliance claims, brand judgement or source conflicts to a stronger model or the lead.
-- Ask it to return a narrow diff packet: frame ID, node ID, exact current text, replacement text and a one-line rationale. Omit unchanged nodes.
-- Keep the subagent read-only. It must not call the local bridge, edit the Figma file, or perform visual verification.
-- The lead reviews the proposed wording, owns the live bridge connection, makes all mutations serially, and verifies the result. Never apply a subagent's text blindly.
-
-The bridge has one live plugin connection and Figma mutations are serial. Delegation improves preparation quality and token use; it does not make the live write path parallel or safer.
+- Do quick lookups, short diffs and known batches directly. Delegate only independent work large enough for parallelism to save time after briefing, retries and review. Keep dependent steps together. If subagents are unavailable, do the work directly.
+- Use the client's subagent tool when available and authorised. For each packet, select the fastest, lowest-cost available model or effort that can do it reliably. Use lighter agents for mechanical read-only work (copy diffs, asset inventories or metadata checks). Keep ambiguous decisions, linked edits and recovery with the lead; escalate if evidence is missing or a result fails verification. Don't hard-code a model name.
+- Brief each helper with the goal, approved scope, authoritative source, protected content, a compact snapshot with stable IDs, and acceptance checks. Ask for only changed IDs, exact current and proposed values, the evidence, and unresolved conflicts. No bridge calls, canvas edits or final sign-off.
+- The lead checks proposals against the source and fresh target IDs, resolves overlaps, and is the only live writer. Apply serial batches with stale guards and verify the result, including linkage, overrides, fit and untouched neighbours where relevant. Re-read before retrying a failed write.
 
 ## External copy-sync recipe
 

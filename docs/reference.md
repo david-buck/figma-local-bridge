@@ -63,7 +63,7 @@ An in-place conversion or newly combined set may remain after a later failure. C
 
 The following tools expose specific Figma operations.
 
-- `figma_run_batch` — make one round trip for up to 12 ordered native mutations on a verified page and connection. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
+- `figma_run_batch` — make one round trip for up to 12 ordered native mutations on a verified page and connection. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
 
 - `figma_create_variables` — create or update up to 200 local COLOR, FLOAT, STRING or BOOLEAN variables in one collection per call. Get exact collection and mode names from `figma_list_design_system_assets` → `variables.localCollections`. Match `variables.local[].collectionId` and check values by mode ID with `figma_list_page_tokens`. Matching the collection name, variable name and type keeps the ID. Supply just the mode values or same-type aliases you intend to change. Other modes retain their values. Aliases accept local IDs or names, including forward references within this variable list. A typo in a collection, variable or declared mode name can create a new entry.
 - `figma_bind_variables` — bind variables to numeric, boolean, text and paint properties (`fills`/`strokes` take COLOR variables). Validate first; inspect affected fields after a write failure.
@@ -156,8 +156,52 @@ Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds
 }
 ```
 
-The server checks action shapes, supported references and limits before dispatch (12 steps, 32 direct node writes, 64 KiB of step inputs). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
+The server checks action shapes, supported references and limits before dispatch (12 steps, 32 direct node writes, 64 KiB of step metadata including paths). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
 
 The first failure stops the batch. Read `completed`, `failed` and `unattempted`. Inspect `createdNodeIds`, `mutatedNodeIds` and `uncertainNodeIds` on the failed step. An `undoWarning` means Figma could not confirm the undo boundary. Completed edits remain. A timeout, disconnect or inconsistent reply after dispatch leaves the outcome unknown. Recheck the same page and retry only work confirmed missing.
 
-For a logo library, import approved local SVGs first with `figma_import_svg_files`. Feed the returned frame IDs into one `createComponents` step and name them consistently, for example `Theme=Light, Mark=Wordmark` and `Theme=Light, Mark=Icon`. Reference those component IDs by index in `combineAsVariants`, then place a test instance.
+### Import and convert an asset group
+
+Check that the MCP tool schema, bridge owner and connected plugin support the new options. Both capability lists in `figma_bridge_status` must include `ordered-batch-v2`. If either side only supports v1, use `figma_import_svg_files` followed by `figma_create_components`. Never retry a dispatched batch through the fallback until its outcome is known.
+
+```json
+{
+  "contextId": "<plugin.batchContextId>",
+  "pageId": "<plugin.pageId>",
+  "detail": "summary",
+  "includeIds": ["masters"],
+  "steps": [
+    {"id": "art", "action": "importSvgFiles", "input": {"files": [
+      {"path": "/assets/sun.svg", "width": 24, "x": 0, "y": 0},
+      {"path": "/assets/moon.svg", "width": 24, "x": 40, "y": 0}
+    ]}},
+    {"id": "masters", "action": "createComponents", "input": {
+      "nodeIds": {"allFrom": "art"},
+      "names": ["Icon/Sun", "Icon/Moon"],
+      "descriptions": ["Daylight", "Night mode"]
+    }}
+  ]
+}
+```
+
+Use absolute paths to trusted SVGs. The MCP reads and screens the whole group before dispatch. Screening is best effort. Only the markup and placement fields reach Figma. The optional shared `parentId` goes beside `files` and must resolve to an ordinary frame outside components and instances. Omit it for the current page. Auto Layout controls positioning in a layout parent.
+
+One group of up to 100 SVGs (2 MiB each, 24 MiB total) and one conversion of that group have separate limits from the 32 direct writes. Both count toward 12 steps. `allFrom` consumes an entire earlier, unmodified import once. Names and descriptions follow file order. Refer to the resulting components with `{"from":"masters","index":1}`. Conversion can retire the original frame IDs. For example, combine two suitably named components as variants and place a linked instance using its set.
+
+### Update linked instances
+
+After confirming the instance and its main, use a `setInstanceProperties` step. Replace the example IDs and keys with the values read from the target page.
+
+```json
+{"id": "label", "action": "setInstanceProperties", "input": {"items": [
+  {"nodeId": "1:2", "expectedComponentId": "1:1", "properties": {"Label#1:1": "Transfer", "Show#1:2": false}}
+]}}
+```
+
+Use up to 12 items. An instance can also come from a preceding `createComponentInstance` step. Supply `expectedComponentId` to guard the exact main component, including the specific variant when applicable. The batch requires exact exposed TEXT, BOOLEAN or INSTANCE_SWAP keys and local mains and swap targets on the confirmed page. Use the standalone instance tool for variant changes.
+
+### Read results and recover
+
+By default, each completed step returns its created and mutated IDs. Set `detail` to `summary` to get counts on success. Use `includeIds` to retain IDs from selected steps for placement or a targeted read such as `figma_get_component_keys`. Never replay a successful batch to request more detail.
+
+The new import, group conversion and override steps report `verifiedCount` after checking their native fields at that step. Checks cover import names, parent and bounds, local component identity and requested metadata, or the instance main and requested values. Check visual appearance separately when it matters. Later steps may change earlier results. Failures and undo warnings always keep the full ID lists. The batch has no rollback guarantee.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 — 2026-12-19
+
+**Build components in fewer calls.** An ordered batch can now import up to 100 approved local SVGs and turn them into named, described Figma components. Later steps can refer to earlier results, and the batch can apply guarded property overrides to an existing instance. Check that both the bridge and plugin report `ordered-batch-v2` before using these actions.
+
+**Keep large responses small.** Use `detail: "summary"` for counts and verification details, and `includeIds` for the results you need next. Full results remain the default. If a step fails, the response still tells you which steps ran and what to inspect before retrying. See the [batch examples](docs/reference.md).
+
+**Updated workflow skill for Claude Code and Codex.** Handle quick jobs directly. Delegate substantial, independent preparation to a suitably sized read-only helper, and have one lead verify the results and make the canvas edits.
+
+Restart the MCP server and reload the Figma development plugin together. The updated batch path was tested through the bundled bridge with a simulated Figma host; native Desktop testing is still pending.
+
 ## 1.0.0 — 2026-12-18
 
 **Build editable design systems from the local bridge.** Create variables with modes and aliases (`figma_create_variables`), bind them to layers, and create reusable text, paint and effect styles. Convert frames or groups with `figma_create_components`, build sets with `figma_combine_as_variants`, and expose editable text, visibility and swap controls with `figma_component_properties`. Place a linked instance with `figma_create_component_instance` and override its exposed properties with `figma_set_instance_properties`. This release also adds guarded layer renaming and finer auto-layout controls.

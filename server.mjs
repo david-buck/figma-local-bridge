@@ -19,7 +19,7 @@ const replacedSessionRetentionMs = 5 * 60_000;
 const proxyHealthIntervalMs = 2_000;
 const operationRetentionMs = 60 * 60_000;
 const operationHardTimeoutMs = 30 * 60_000;
-const bridgeVersion = "1.0.0";
+const bridgeVersion = "1.1.0";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
@@ -176,7 +176,7 @@ function bridgeStatusSnapshot() {
   return {
     connected: active.length === 1,
     activePluginCount: active.length,
-    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability, "design-system-v1", "ordered-batch-v1"] },
+    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability, "design-system-v1", "ordered-batch-v1", "ordered-batch-v2"] },
     ...(session ? {
       plugin: {
         ...session.info,
@@ -653,7 +653,17 @@ function needsDesignSystemTools(name, input = {}) {
   return ["createFrame", "createRectangle", "createEllipse", "styleNode"].includes(name) && layout(input);
 }
 
+function needsBatchV2(input) {
+  return input?.detail !== undefined || input?.includeIds !== undefined ||
+    (Array.isArray(input?.steps) && input.steps.some((step) =>
+      step?.action === "importSvgFiles" || step?.action === "setInstanceProperties" ||
+      (step?.action === "createComponents" && !Array.isArray(step.input?.nodeIds))));
+}
+
 function checkDesignPlugin(name, input, info) {
+  if (name === "runBatch" && needsBatchV2(input) && !info?.capabilities?.includes("ordered-batch-v2")) {
+    throw new Error("This batch requires ordered-batch-v2. Update and reopen the Figma plugin. No command was sent.");
+  }
   if (name === "runBatch" && !info?.capabilities?.includes("ordered-batch-v1")) {
     throw new Error("Reopen Local MCP Bridge in Figma to load ordered batches; no command was sent.");
   }
@@ -825,7 +835,7 @@ async function operationStatusForMcp(operationId, includeResult) {
 async function requireDesignOwner(name, input) {
   if (name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await ownerRequest("/v1/status");
-  const capability = name === "runBatch" ? "ordered-batch-v1" : "design-system-v1";
+  const capability = name === "runBatch" ? (needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1") : "design-system-v1";
   if (!status.bridge?.capabilities?.includes(capability)) throw new Error("Restart the MCP bridge owner using the updated build; no command was sent.");
 }
 async function requireTrackedOwner() {
@@ -2473,33 +2483,42 @@ server.registerTool("figma_import_svg", {
   } catch (error) { return failure(error); }
 });
 
+const svgFileFields = {
+  path: z.string().trim().min(1).max(1_000).describe("Absolute path ending in .svg."),
+  name: z.string().trim().min(1).max(200).optional().describe("Layer name. Defaults to the file name without .svg."),
+  parentId: nodeId.optional(),
+  x: z.number().finite().min(-100_000).max(100_000).optional(),
+  y: z.number().finite().min(-100_000).max(100_000).optional(),
+  width: z.number().finite().min(1).max(10_000).optional(),
+  height: z.number().finite().min(1).max(10_000).optional(),
+};
+
+// Only the local tool handler resolves paths. Neither the proxy route nor
+// the plugin accepts file paths in an ordered batch.
+async function readSvgFiles(specs) {
+  const files = [];
+  let total = 0;
+  for (const file of specs) {
+    let read;
+    try { read = await readSvgFile(file.path); }
+    catch (error) { throw new Error(`No SVG files were imported: ${error instanceof Error ? error.message : String(error)}`); }
+    total += read.bytes;
+    if (total > maxSvgBatchBytes) throw new Error("No SVG files were imported: the batch exceeds 24 MB. Split it into several calls.");
+    const { path, ...spec } = file;
+    files.push({ ...spec, name: file.name ?? svgFileStem(path), svg: read.svg });
+  }
+  return files;
+}
+
 server.registerTool("figma_import_svg_files", {
   title: "Import many SVG files from disk into Figma",
   description: "Import up to 100 .svg files in one validated batch. The server reads each absolute path itself (UTF-8, max 2 MB each, 24 MB total), screens for common active content and external links, and sends the markup directly to Figma. Use trusted assets only. Screening is best effort. Every file is checked before anything is imported; if any import fails, the plugin attempts to remove any imports already created. If only one of width and height is given the other follows the SVG's proportions. Returns the created node IDs per file. Name defaults to the file name without .svg; convert results to components with figma_create_components.",
   inputSchema: {
-    files: z.array(z.object({
-      path: z.string().trim().min(1).max(1_000).describe("Absolute path ending in .svg."),
-      name: z.string().trim().min(1).max(200).optional().describe("Layer name. Defaults to the file name without .svg."),
-      parentId: nodeId.optional(),
-      x: z.number().finite().min(-100_000).max(100_000).optional(),
-      y: z.number().finite().min(-100_000).max(100_000).optional(),
-      width: z.number().finite().min(1).max(10_000).optional(),
-      height: z.number().finite().min(1).max(10_000).optional(),
-    })).min(1).max(100),
+    files: z.array(z.object(svgFileFields)).min(1).max(100),
   },
 }, async (input) => {
   try {
-    const files = [];
-    let total = 0;
-    for (const file of input.files) {
-      let read;
-      try { read = await readSvgFile(file.path); }
-      catch (error) { throw new Error(`No SVG files were imported: ${error instanceof Error ? error.message : String(error)}`); }
-      total += read.bytes;
-      if (total > maxSvgBatchBytes) throw new Error("No SVG files were imported: the batch exceeds 24 MB. Split it into several calls.");
-      const { path, ...spec } = file;
-      files.push({ ...spec, name: file.name ?? svgFileStem(path), svg: read.svg });
-    }
+    const files = await readSvgFiles(input.files);
     return output(await sendCommand("importSvgFiles", { files }, 120_000));
   } catch (error) { return failure(error); }
 });
@@ -2876,14 +2895,34 @@ server.registerTool("figma_set_layout", {
 // Only node-ID fields opt in to references. No JSON paths, general expressions,
 // SDK eval, dynamic tool routing or access to arbitrary other tool arguments.
 const batchStepId = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,39}$/);
-const batchNodeRef = z.strictObject({ from: batchStepId, index: z.number().int().min(0).max(11).default(0) });
+const batchNodeRef = z.strictObject({ from: batchStepId, index: z.number().int().min(0).max(99).default(0) });
 const batchNode = z.union([nodeId, batchNodeRef]);
 const batchParallelFields = ["names", "descriptions", "descriptionMarkdowns"];
 const batchVariants = combineVariantsSchema.shape;
 const batchFrame = createFrameSchema.shape;
 const batchInstance = createInstanceSchema.shape;
 const batchLayout = setLayoutSchema.shape;
+const { path: svgPath, parentId: _svgParent, ...svgPlacement } = svgFileFields;
+const batchImport = (wire) => z.strictObject({
+  parentId: batchNode.optional(),
+  files: z.array(z.strictObject(wire
+    ? { ...svgPlacement, name: z.string().min(1).max(1_000), svg: z.string().min(1).max(maxSvgFileBytes) }
+    : { ...svgPlacement, path: svgPath })).min(1).max(100),
+});
 const batchActions = {
+  importSvgFiles: {
+    schema: batchImport(false), wireSchema: batchImport(true),
+    refs: (a) => [a.parentId], writes: () => 0, outputs: (a) => a.files.length,
+  },
+  setInstanceProperties: {
+    schema: z.strictObject({ items: z.array(z.strictObject({
+      nodeId: batchNode,
+      expectedComponentId: nodeId.optional(),
+      properties: z.record(z.string().min(1).max(300), z.union([z.string().max(10_000), z.boolean()]))
+        .refine((p) => Object.keys(p).length > 0, "Provide at least one property."),
+    })).min(1).max(12) }),
+    refs: (a) => a.items.map((item) => item.nodeId), writes: (a) => a.items.length, outputs: () => 0,
+  },
   createFrame: { schema: z.strictObject({ ...batchFrame, parentId: batchNode.optional() }), refs: (a) => [a.parentId], writes: () => 1, outputs: () => 1 },
   setLayout: { schema: z.strictObject({ ...batchLayout, nodeId: batchNode }).refine((a) => layoutFieldNames.some((f) => a[f] !== undefined), "Provide at least one field to change."), refs: (a) => [a.nodeId], writes: () => 1, outputs: () => 0 },
   renameNodes: {
@@ -2891,11 +2930,12 @@ const batchActions = {
     refs: (a) => a.renames.map((r) => r.nodeId), writes: (a) => a.renames.length, outputs: () => 0,
   },
   createComponents: {
-    schema: z.strictObject({ ...createComponentsSchema.shape, nodeIds: z.array(batchNode).min(1).max(12) }).refine(
-      (a) => batchParallelFields.every((f) => a[f] === undefined || a[f].length === a.nodeIds.length),
-      "Names and descriptions must match the number of input nodes.",
-    ),
-    refs: (a) => a.nodeIds, writes: (a) => a.nodeIds.length, outputs: (a) => a.nodeIds.length,
+    schema: z.strictObject({ ...createComponentsSchema.shape, nodeIds: z.union([
+      z.array(batchNode).min(1).max(12), z.strictObject({ allFrom: batchStepId }),
+    ]) }),
+    refs: (a) => Array.isArray(a.nodeIds) ? a.nodeIds : [],
+    writes: (a) => a.nodeIds.length ?? 0,
+    outputs: (a, previous) => a.nodeIds.length ?? previous.get(a.nodeIds.allFrom)?.count ?? 0,
   },
   combineAsVariants: { schema: z.strictObject({ ...batchVariants, componentIds: z.array(batchNode).min(1).max(12) }), refs: (a) => a.componentIds, writes: (a) => a.componentIds.length + 1, outputs: () => 1 },
   createComponentInstance: {
@@ -2905,8 +2945,8 @@ const batchActions = {
     refs: (a) => [a.componentId, a.parentId], writes: () => 1, outputs: () => 1,
   },
 };
-const batchStep = z.discriminatedUnion("action", Object.entries(batchActions).map(([action, spec]) =>
-  z.strictObject({ id: batchStepId, action: z.literal(action), input: spec.schema }),
+const batchStep = (wire) => z.discriminatedUnion("action", Object.entries(batchActions).map(([action, spec]) =>
+  z.strictObject({ id: batchStepId, action: z.literal(action), input: wire && spec.wireSchema ? spec.wireSchema : spec.schema }),
 ));
 
 // Reject mistakes that can be identified without consulting the canvas.
@@ -2925,25 +2965,52 @@ function validateBatchFields({ action, input }, issue) {
 }
 
 function acceptsBatchSource(action, fieldIndex, source) {
-  if (action === "createComponents") return source === "createFrame";
+  if (action === "importSvgFiles" || action === "createComponents") return source === "createFrame";
+  if (action === "setInstanceProperties") return source === "createComponentInstance";
   if (action === "combineAsVariants") return source === "createComponents";
   if (action === "createComponentInstance" && fieldIndex === 0) return source === "createComponents" || source === "combineAsVariants";
   if (action === "createComponentInstance" || action === "createFrame") return source === "createFrame" || source === "createComponents";
   return true;
 }
 
-const batchInputSchema = z.strictObject({
+const batchSchema = (wire) => z.strictObject({
   contextId: z.uuid().describe("Copy plugin.batchContextId from a fresh figma_bridge_status result. Expires on reconnect."),
   pageId: nodeId.describe("The page ID confirmed by figma_bridge_status."),
-  steps: z.array(batchStep).min(1).max(12),
-}).superRefine(({ steps }, ctx) => {
+  steps: z.array(batchStep(wire)).min(1).max(12).describe("Every step requires id, action and input. Put action arguments inside input."),
+  detail: z.literal("summary").optional().describe("Compact successful steps. Failures always retain full ID lists."),
+  includeIds: z.array(batchStepId).min(1).max(12).optional().describe("Retain IDs for these step IDs in a summary."),
+}).superRefine(({ steps, detail, includeIds }, ctx) => {
   const previous = new Map();
+  const consumed = new Set();
   let writes = 0;
+  let imports = 0;
+  let editedImport = false;
+  let svgBytes = 0;
   steps.forEach((step, index) => {
     const spec = batchActions[step.action];
     const issue = (message) => ctx.addIssue({ code: "custom", path: ["steps", index], message });
     if (previous.has(step.id)) issue(`Duplicate step ID "${step.id}".`);
     validateBatchFields(step, issue);
+    const count = spec.outputs(step.input, previous);
+    if (step.action === "importSvgFiles") {
+      if (++imports > 1) issue("Only one SVG import group is allowed per batch.");
+      if (wire) for (const file of step.input.files) {
+        const size = Buffer.byteLength(file.svg);
+        if (size > maxSvgFileBytes || (svgBytes += size) > maxSvgBatchBytes) {
+          issue("SVG payload exceeds 2 MiB per file or 24 MiB total.");
+          break;
+        }
+        try { assertSafeSvg(file.svg, "Batch SVG"); } catch (error) { issue(error.message); }
+      }
+    }
+    if (step.action === "createComponents") {
+      const source = step.input.nodeIds.allFrom;
+      if (source) {
+        if (previous.get(source)?.action !== "importSvgFiles" || editedImport || consumed.has(source)) issue("allFrom requires an earlier, unmodified importSvgFiles group.");
+        consumed.add(source);
+      }
+      if (batchParallelFields.some((f) => step.input[f] !== undefined && step.input[f].length !== count)) issue("Names and descriptions must match the number of input nodes.");
+    }
     const targets = new Set();
     for (const [fieldIndex, value] of spec.refs(step.input).entries()) {
       if (value === undefined) continue;
@@ -2952,15 +3019,35 @@ const batchInputSchema = z.strictObject({
       targets.add(key);
       if (typeof value === "string") continue;
       const source = previous.get(value.from);
+      if (source?.action === "importSvgFiles") editedImport = true;
+      if (consumed.has(value.from)) issue("An import was already converted. Reference its component outputs instead.");
       if (!source || value.index >= source.count) issue(`Reference ${value.from}[${value.index}] must refer to a created node from an earlier step.`);
       else if (!acceptsBatchSource(step.action, fieldIndex, source.action)) issue(`Incompatible reference from ${source.action} to ${step.action}.`);
     }
-    previous.set(step.id, { action: step.action, count: spec.outputs(step.input) });
+    previous.set(step.id, { action: step.action, count });
     writes += spec.writes(step.input);
   });
   if (writes > 32) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit one batch to at most 32 node writes." });
-  if (Buffer.byteLength(JSON.stringify(steps)) > 65_536) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit batch steps to 64 KiB total." });
+  if (includeIds && (!detail || new Set(includeIds).size !== includeIds.length || includeIds.some((id) => !previous.has(id)))) {
+    ctx.addIssue({ code: "custom", path: ["includeIds"], message: "Select unique step IDs in summary mode." });
+  }
+  const metadata = JSON.stringify(wire ? steps.map((step) => step.action === "importSvgFiles"
+    ? { ...step, input: { ...step.input, files: step.input.files.map(({ svg, ...file }) => file) } }
+    : step) : steps);
+  if (Buffer.byteLength(metadata) > 65_536) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit batch metadata to 64 KiB total." });
 });
+
+const batchInputSchema = batchSchema(true);
+const batchToolSchema = batchSchema(false);
+async function prepareBatch(input) {
+  const steps = [];
+  for (const step of input.steps) {
+    if (step.action !== "importSvgFiles") { steps.push(step); continue; }
+    const files = await readSvgFiles(step.input.files);
+    steps.push({ ...step, input: { ...step.input, files } });
+  }
+  return { ...input, steps };
+}
 
 function requireBatchResult(input, result) {
   const invalid = () => {
@@ -2970,38 +3057,69 @@ function requireBatchResult(input, result) {
   const matches = (entry, step) => step && entry?.id === step.id && entry.action === step.action;
   if (typeof result?.ok !== "boolean" || result.pageId !== input.pageId || !Array.isArray(result.completed) || !Array.isArray(result.unattempted)) invalid();
   const known = new Map();
+  const v2 = needsBatchV2(input);
   for (const [i, entry] of result.completed.entries()) {
     const step = input.steps[i];
     if (!matches(entry, step) || !ids(entry.createdNodeIds) || !ids(entry.mutatedNodeIds)) invalid();
     const spec = batchActions[step.action];
-    if (entry.createdNodeIds.length !== spec.outputs(step.input)) invalid();
-    const targets = spec.refs(step.input).map((ref) => typeof ref === "object" ? known.get(ref.from)?.[ref.index] : ref);
+    const count = spec.outputs(step.input, known);
+    if (entry.createdNodeIds.length !== count) invalid();
+    const verified = step.action === "setInstanceProperties" ? step.input.items.length
+      : step.action === "importSvgFiles" || step.input.nodeIds?.allFrom ? count : undefined;
+    if (v2 && (entry.verifiedCount !== verified || entry.uncertainNodeIds !== undefined || entry.error !== undefined || entry.ok === false)) invalid();
+    const targets = spec.refs(step.input).map((ref) => typeof ref === "object" ? known.get(ref.from)?.ids[ref.index] : ref);
     const expected = step.action === "combineAsVariants" ? [...entry.createdNodeIds, ...targets]
-      : ["setLayout", "renameNodes"].includes(step.action) ? targets : [];
+      : ["setLayout", "renameNodes", "setInstanceProperties"].includes(step.action) ? targets : [];
     if (entry.mutatedNodeIds.some((id) => !expected.includes(id)) || (step.action !== "renameNodes" && entry.mutatedNodeIds.length !== expected.length)) invalid();
-    known.set(step.id, entry.createdNodeIds);
+    if (step.action === "setInstanceProperties" && entry.mutatedNodeIds.some((id, i) => id !== targets[i])) invalid();
+    known.set(step.id, { count, ids: entry.createdNodeIds });
   }
   const firstIncomplete = result.completed.length;
   if (result.ok) {
+    if (v2 && (result.uncertainNodeIds !== undefined || result.error !== undefined)) invalid();
     if (firstIncomplete !== input.steps.length || result.failed !== undefined || result.unattempted.length) invalid();
   } else {
     const failed = result.failed;
     if (!matches(failed, input.steps[firstIncomplete]) || typeof failed.error !== "string" || !failed.error.trim() || typeof failed.mayHaveChangedCanvas !== "boolean") invalid();
     for (const field of ["createdNodeIds", "mutatedNodeIds", "uncertainNodeIds"]) if (failed[field] !== undefined && !ids(failed[field])) invalid();
+    if (v2) {
+      const step = input.steps[firstIncomplete];
+      const created = failed.createdNodeIds ?? [];
+      const mutated = failed.mutatedNodeIds ?? [];
+      const uncertain = failed.uncertainNodeIds ?? [];
+      if (created.length > batchActions[step.action].outputs(step.input, known)) invalid();
+      if (!failed.mayHaveChangedCanvas && (created.length || mutated.length || uncertain.length)) invalid();
+      if (step.action === "setInstanceProperties") {
+        const ids = step.input.items.map(({ nodeId }) => typeof nodeId === "string" ? nodeId : known.get(nodeId.from)?.ids[nodeId.index]);
+        if ([...mutated, ...uncertain].some((id) => !ids.includes(id))) invalid();
+      }
+    }
     const remaining = input.steps.slice(firstIncomplete + 1);
     if (result.unattempted.length !== remaining.length || result.unattempted.some((entry, i) => !matches(entry, remaining[i]))) invalid();
   }
   return result;
 }
 
+// Only compact a fully validated success. Never discard recovery information.
+function batchOutput(input, result) {
+  if (!result.ok) return { ...output(result), isError: true };
+  if (!input.detail || result.undoWarning) return output(result);
+  const completed = result.completed.map(({ id, action, createdNodeIds, mutatedNodeIds, verifiedCount }) => ({
+    id, action, created: createdNodeIds.length, mutated: mutatedNodeIds.length, verifiedCount,
+    ...(input.includeIds?.includes(id) ? { createdNodeIds, mutatedNodeIds } : {}),
+  }));
+  return { content: [{ type: "text", text: JSON.stringify({ ...result, completed }) }] };
+}
+
 server.registerTool("figma_run_batch", {
   title: "Run ordered Figma actions in one batch",
-  description: "Run up to 12 approved native actions in the order specified. Confirm the Figma page and connection using figma_bridge_status. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Require expectedName for renames. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. The batch stops at the first failure, reports completed IDs, the failed step and unattempted steps, and does not roll back successful edits. Inspect failures before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
-  inputSchema: batchInputSchema,
+  description: "Run 1-12 ordered actions after figma_bridge_status. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
+  inputSchema: batchToolSchema,
 }, async (input) => {
   try {
-    const result = requireBatchResult(input, await sendCommand("runBatch", input, 120_000));
-    return { ...output(result), ...(result?.ok === false ? { isError: true } : {}) };
+    const prepared = await prepareBatch(input);
+    const result = requireBatchResult(prepared, await sendCommand("runBatch", prepared, 120_000));
+    return batchOutput(prepared, result);
   } catch (error) { return failure(error); }
 });
 
