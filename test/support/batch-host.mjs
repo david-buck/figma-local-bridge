@@ -109,7 +109,7 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
       assert.equal(origin, "http://localhost:3846");
       if (legacy && options.body) {
         const body = JSON.parse(options.body);
-        if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => cap !== "ordered-batch-v2");
+        if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => !["ordered-batch-v2", "design-system-v2"].includes(cap));
         options.body = JSON.stringify(body);
       }
       if (pathname === "/v1/result" && host.alterReply) {

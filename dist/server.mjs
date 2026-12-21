@@ -31362,9 +31362,11 @@ function rejectSession(session, message, status = 409, rememberReplacement = fal
     if (pending.operation) {
       const dispatched = pending.operation.startedAt !== null;
       settleOperation(pending.operation, dispatched ? "unknown" : "failed", new Error(dispatched ? `${message} The operation was dispatched, so its outcome is unknown. Inspect the affected Figma document before retrying.` : `${message} The operation was not dispatched; no changes were made by this command.`));
-    } else if (pending.batchPageId) {
+    } else if (pending.batchPageId || pending.designNodeId) {
       const queued = session.queue.some((command) => command.id === id);
-      pending.reject(new Error(queued ? `${message} The batch was not dispatched.` : `${message} The dispatched batch outcome is unknown. Inspect page ${pending.batchPageId} before retrying.`));
+      const target = pending.batchPageId ? `page ${pending.batchPageId}` : `node ${pending.designNodeId}`;
+      const kind = pending.batchPageId ? "batch" : "edit";
+      pending.reject(new Error(queued ? `${message} The ${kind} was not dispatched.` : `${message} The dispatched ${kind} outcome is unknown. Inspect ${target} before retrying.`));
     } else pending.reject(new Error(message));
   }
   session.pending.clear();
@@ -31380,7 +31382,7 @@ function bridgeStatusSnapshot() {
   return {
     connected: active.length === 1,
     activePluginCount: active.length,
-    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability, "design-system-v1", "ordered-batch-v1", "ordered-batch-v2"] },
+    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability, "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"] },
     ...session ? {
       plugin: {
         ...session.info,
@@ -31693,6 +31695,7 @@ var bridge = http.createServer(async (request, response) => {
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1e3 || timeoutMs > 6e5) return json2(response, 400, { error: "timeoutMs must be between 1000 and 600000." });
       if (body.tracked) {
         if (body.name === "runBatch") return json2(response, 400, { error: "Ordered batches are synchronous commands." });
+        if (needsDesignSystemV2(body.name, body.input)) return json2(response, 400, { error: "Design-system commands cannot be tracked." });
         const result = await sendTrackedLocalCommand(body.name, body.input, {
           operationId: body.operationId,
           waitForCompletion: body.waitForCompletion !== false,
@@ -31820,10 +31823,21 @@ function needsDesignSystemTools(name, input = {}) {
   if (name === "composeFrame") return !!(layout(input.frame) || input.elements?.some((item) => layout(item) || item.type === "text" && item.fillTokenId));
   return ["createFrame", "createRectangle", "createEllipse", "styleNode"].includes(name) && layout(input);
 }
+function needsDesignSystemV2(name, input) {
+  return ["setVariableMode", "setInstanceExposure", "addVariantInteractions"].includes(name) || name === "queryPageNodes" && (input?.nodeIds !== void 0 || input?.collectionId !== void 0);
+}
+function designEditTarget(name, input) {
+  if (name === "setVariableMode") return input.nodeId;
+  if (name === "setInstanceExposure") return input.instanceId;
+  if (name === "addVariantInteractions") return input.sourceId;
+}
 function needsBatchV2(input) {
   return input?.detail !== void 0 || input?.includeIds !== void 0 || Array.isArray(input?.steps) && input.steps.some((step) => step?.action === "importSvgFiles" || step?.action === "setInstanceProperties" || step?.action === "createComponents" && !Array.isArray(step.input?.nodeIds));
 }
 function checkDesignPlugin(name, input, info) {
+  if (needsDesignSystemV2(name, input) && !info?.capabilities?.includes("design-system-v2")) {
+    throw new Error("This command requires design-system-v2. Update and reopen the Figma plugin. No command was sent.");
+  }
   if (name === "runBatch" && needsBatchV2(input) && !info?.capabilities?.includes("ordered-batch-v2")) {
     throw new Error("This batch requires ordered-batch-v2. Update and reopen the Figma plugin. No command was sent.");
   }
@@ -31844,6 +31858,7 @@ function sendLocalCommand(name, input, timeoutMs = 3e4) {
   }
   const session = liveSessions[0];
   checkDesignPlugin(name, input, session.info);
+  if (needsDesignSystemV2(name, input)) input = designInputSchemas[name].parse(input);
   if (name === "runBatch") {
     input = batchInputSchema.parse(input);
     if (input.contextId !== session.batchContextId || input.pageId !== session.info?.pageId) {
@@ -31862,7 +31877,7 @@ function sendLocalCommand(name, input, timeoutMs = 3e4) {
       const outcome = queuedIndex !== -1 ? "The command was not dispatched and has been removed from the queue. Confirm the bridge plugin is still open and connected." : "The command was dispatched, so its outcome is unknown. Re-read the affected Figma state before retrying.";
       reject(new Error(`Figma did not respond within ${Math.round(timeoutMs / 1e3)} seconds. ${outcome}`));
     }, timeoutMs);
-    session.pending.set(id, { resolve, reject, timeout, ...name === "runBatch" ? { batchPageId: input.pageId } : {} });
+    session.pending.set(id, { resolve, reject, timeout, designNodeId: designEditTarget(name, input), ...name === "runBatch" ? { batchPageId: input.pageId } : {} });
   });
   session.queue.push(command);
   completePoll(session);
@@ -31953,6 +31968,8 @@ async function sendCommand(name, input, timeoutMs = 3e4) {
     if (name === "runBatch" && !error51.ownerRejected) {
       throw new Error(`${error51.message} Batch outcome is unknown. Inspect page ${input.pageId} before retrying.`);
     }
+    const target = designEditTarget(name, input);
+    if (target && !error51.ownerRejected) throw new Error(`${error51.message} Edit outcome is unknown. Inspect node ${target} before retrying.`);
     throw error51;
   }
 }
@@ -31987,10 +32004,12 @@ async function operationStatusForMcp(operationId, includeResult) {
   return response.operation;
 }
 async function requireDesignOwner(name, input) {
-  if (name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
+  const v2 = needsDesignSystemV2(name, input);
+  if (!v2 && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await ownerRequest("/v1/status");
-  const capability = name === "runBatch" ? needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1" : "design-system-v1";
-  if (!status.bridge?.capabilities?.includes(capability)) throw new Error("Restart the MCP bridge owner using the updated build; no command was sent.");
+  const capability = name === "runBatch" ? needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1" : v2 ? "design-system-v2" : "design-system-v1";
+  if (!status.bridge?.capabilities?.includes(capability)) throw new Error(`Restart the MCP bridge owner using the updated build with ${capability}. No command was sent.`);
+  if (v2 && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
   const status = await ownerRequest("/v1/status");
@@ -33085,20 +33104,24 @@ server.registerTool("figma_navigate_to_page", {
     return failure(error51);
   }
 });
+var queryPageNodesSchema = external_exports.object({
+  selector: external_exports.string().trim().min(1).max(500).optional().describe("Optional simple selector, such as FRAME > TEXT[name*=Title]. Supports TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], space and > combinators."),
+  query: external_exports.string().trim().min(1).max(200).optional().describe("Optional case-insensitive name substring filter, applied after the selector when both are given."),
+  nodeTypes: external_exports.array(external_exports.string().trim().min(1).max(60)).max(50).optional().describe("Optional node type filter, for example FRAME, TEXT, or RECTANGLE."),
+  limit: external_exports.number().int().min(1).max(1e3).default(250),
+  includeHierarchy: external_exports.boolean().default(false).describe("Return the top-level page tree rather than a flat filtered result."),
+  maxDepth: external_exports.number().int().min(0).max(20).default(4).describe("Maximum child depth when includeHierarchy is true."),
+  nodeIds: external_exports.array(nodeId).min(1).max(10).optional().describe("Inspect these exact current-page IDs for instance exposure and variant interactions. Omit filters and hierarchy."),
+  collectionId: tokenId.optional().describe("With nodeIds, also read explicit and resolved mode IDs for this collection.")
+}).refine(({ nodeIds, collectionId, selector, query, nodeTypes, includeHierarchy, limit }) => nodeIds ? !selector && !query && !nodeTypes && !includeHierarchy && nodeIds.length <= limit && new Set(nodeIds).size === nodeIds.length : collectionId === void 0, "Use unique nodeIds within the limit, without filters or hierarchy. A collectionId requires nodeIds.");
 server.registerTool("figma_query_page_nodes", {
   title: "Query Figma page nodes",
-  description: "List nodes on the active Figma page with stable IDs, bounds, parent hierarchy, and concise visual/text style metadata. Use selector for a simple selector (TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], combined with a space for descendants or > for children, for example FRAME > TEXT[name*=Title]); query and nodeTypes further filter the result, and also work alone. Set includeHierarchy to retrieve the page's top-level tree instead.",
-  inputSchema: {
-    selector: external_exports.string().trim().min(1).max(500).optional().describe("Optional simple selector, such as FRAME > TEXT[name*=Title]. Supports TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], space and > combinators."),
-    query: external_exports.string().trim().min(1).max(200).optional().describe("Optional case-insensitive name substring filter, applied after the selector when both are given."),
-    nodeTypes: external_exports.array(external_exports.string().trim().min(1).max(60)).max(50).optional().describe("Optional node type filter, for example FRAME, TEXT, or RECTANGLE."),
-    limit: external_exports.number().int().min(1).max(1e3).default(250),
-    includeHierarchy: external_exports.boolean().default(false).describe("Return the top-level page tree rather than a flat filtered result."),
-    maxDepth: external_exports.number().int().min(0).max(20).default(4).describe("Maximum child depth when includeHierarchy is true.")
-  }
+  description: "List nodes on the active Figma page with stable IDs, bounds, parent hierarchy, and concise visual/text style metadata. Filter by selector, query or nodeTypes. Use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (up to 10) and optional collectionId for compact design-system readback, including exposedInstances on real instances.",
+  inputSchema: queryPageNodesSchema
 }, async (input) => {
   try {
-    return output(await sendCommand("queryPageNodes", input));
+    const result = await sendCommand("queryPageNodes", input);
+    return output(input.nodeIds ? requireDesignNodes(input, result) : result);
   } catch (error51) {
     return failure(error51);
   }
@@ -33910,6 +33933,136 @@ server.registerTool("figma_create_variables", {
     return failure(error51);
   }
 });
+var variantConnection = external_exports.strictObject({
+  trigger: external_exports.enum(["ON_HOVER", "ON_PRESS"]),
+  destinationId: nodeId.describe("A different variant in the source component set.")
+});
+var designInputSchemas = {
+  queryPageNodes: queryPageNodesSchema,
+  setVariableMode: external_exports.strictObject({
+    nodeId,
+    collectionId: tokenId,
+    modeId: tokenId.nullable().describe("A mode ID from this collection, or null to clear the explicit mode and inherit.")
+  }),
+  setInstanceExposure: external_exports.strictObject({
+    componentId: nodeId.describe("Nearest containing main component or individual variant ID."),
+    instanceId: nodeId.describe("Primary instance inside that component, outside any other instance."),
+    exposed: external_exports.boolean()
+  }).refine(({ componentId, instanceId }) => componentId !== instanceId, "The instance and containing component must be different nodes."),
+  addVariantInteractions: external_exports.strictObject({
+    sourceId: nodeId,
+    connections: external_exports.array(variantConnection).min(1).max(2)
+  }).refine(({ sourceId, connections }) => connections.every((c) => c.destinationId !== sourceId) && new Set(connections.map((c) => c.trigger)).size === connections.length, "Each trigger must be unique and must target a different variant from the source.")
+};
+var designResult = external_exports.strictObject({
+  pageId: nodeId,
+  mutatedNodeIds: external_exports.array(nodeId).max(1),
+  undoWarning: external_exports.string().max(1e3).optional()
+});
+var modeState = external_exports.strictObject({ explicitModeId: tokenId.nullable(), resolvedModeId: tokenId.nullable() });
+var namedNode = external_exports.strictObject({ id: nodeId, name: external_exports.string().max(120) });
+var exposureFields = {
+  isExposedInstance: external_exports.boolean(),
+  exposedInstanceCount: external_exports.number().int().nonnegative(),
+  exposedInstances: external_exports.array(namedNode).max(10)
+};
+var inspectedNode = namedNode.extend({
+  type: external_exports.string().min(1).max(60),
+  collectionId: tokenId.optional(),
+  ...modeState.partial().shape
+});
+var inspectedNodes = external_exports.strictObject({
+  page: namedNode,
+  count: external_exports.number().int().min(1).max(10),
+  nodes: external_exports.array(external_exports.union([
+    inspectedNode.extend({
+      type: external_exports.literal("INSTANCE"),
+      ...exposureFields,
+      propertyCount: external_exports.number().int().nonnegative(),
+      propertyKeys: external_exports.array(external_exports.string().max(300)).max(20)
+    }),
+    inspectedNode.extend({
+      type: external_exports.literal("COMPONENT"),
+      componentSetId: nodeId,
+      reactionCount: external_exports.number().int().nonnegative(),
+      interactionCount: external_exports.number().int().nonnegative(),
+      interactions: external_exports.array(variantConnection.extend({ destinationId: nodeId.nullable() })).max(10)
+    }),
+    inspectedNode.refine((node) => node.type !== "INSTANCE")
+  ])).min(1).max(10)
+});
+function requireDesignNodes(input, reply) {
+  const result = inspectedNodes.safeParse(reply).data;
+  const invalid = () => {
+    throw new Error("Incomplete or inconsistent design-system inspection. Confirm the page and node IDs.");
+  };
+  if (!result || result.count !== input.nodeIds.length || result.nodes.length !== result.count) invalid();
+  for (const [i, node] of result.nodes.entries()) {
+    if (node.id !== input.nodeIds[i] || node.collectionId !== input.collectionId) invalid();
+    if (input.collectionId && (node.explicitModeId === void 0 || node.resolvedModeId === void 0 || node.explicitModeId !== null && node.explicitModeId !== node.resolvedModeId)) invalid();
+    if (node.type === "INSTANCE" && (node.exposedInstances.length !== Math.min(10, node.exposedInstanceCount) || node.propertyKeys.length > node.propertyCount)) invalid();
+    if (node.interactions && (node.interactions.length !== Math.min(10, node.interactionCount) || node.interactionCount > node.reactionCount)) invalid();
+  }
+  return result;
+}
+var designResultSchemas = {
+  setVariableMode: designResult.extend({ nodeId, collectionId: tokenId, previous: modeState, ...modeState.shape }),
+  setInstanceExposure: designResult.extend({
+    componentId: nodeId,
+    instanceId: nodeId,
+    previous: external_exports.boolean(),
+    ...exposureFields
+  }),
+  addVariantInteractions: designResult.extend({
+    sourceId: nodeId,
+    componentSetId: nodeId,
+    reactionCount: external_exports.number().int().positive(),
+    connections: external_exports.array(variantConnection.extend({ added: external_exports.boolean() })).min(1).max(2)
+  })
+};
+function designEdit(name) {
+  return async (input) => {
+    try {
+      const reply = await sendCommand(name, input);
+      const result = designResultSchemas[name].safeParse(reply).data;
+      const target = designEditTarget(name, input);
+      const invalid = () => {
+        throw new Error(`Inconsistent Figma readback. Outcome is unknown. Inspect node ${target} before retrying.`);
+      };
+      if (!result || designEditTarget(name, result) !== target) invalid();
+      let changed;
+      if (name === "setVariableMode") {
+        if (result.collectionId !== input.collectionId || result.explicitModeId !== input.modeId || input.modeId !== null && result.resolvedModeId !== input.modeId) invalid();
+        changed = result.previous.explicitModeId !== input.modeId;
+      } else if (name === "setInstanceExposure") {
+        if (result.componentId !== input.componentId || result.isExposedInstance !== input.exposed || result.exposedInstances.length !== Math.min(result.exposedInstanceCount, 10)) invalid();
+        changed = result.previous !== input.exposed;
+      } else {
+        if (result.reactionCount < input.connections.length || result.connections.length !== input.connections.length || result.connections.some((c, i) => c.trigger !== input.connections[i].trigger || c.destinationId !== input.connections[i].destinationId)) invalid();
+        changed = result.connections.some((c) => c.added);
+      }
+      if (result.mutatedNodeIds.length !== Number(changed) || changed && result.mutatedNodeIds[0] !== target) invalid();
+      return output(result);
+    } catch (error51) {
+      return failure(error51);
+    }
+  };
+}
+server.registerTool("figma_set_variable_mode", {
+  title: "Set or clear a node's explicit variable mode",
+  description: "Set an explicit mode on one current-page node. Use collection and mode IDs from figma_list_design_system_assets. Pass modeId null to resume inheritance. Returns previous and current explicitModeId and resolvedModeId for this collection.",
+  inputSchema: designInputSchemas.setVariableMode
+}, designEdit("setVariableMode"));
+server.registerTool("figma_set_instance_exposure", {
+  title: "Expose or hide nested instance properties",
+  description: "Set isExposedInstance inside the nearest local main component or variant. Use exposed=false to unexpose. Cannot cross another instance. Returns the target's own exposedInstances. Inspect a placed instance of the owner with figma_query_page_nodes and nodeIds to see its exposed children.",
+  inputSchema: designInputSchemas.setInstanceExposure
+}, designEdit("setInstanceExposure"));
+server.registerTool("figma_add_variant_interactions", {
+  title: "Add hover or press interactions between Figma variants",
+  description: "Add an instant CHANGE_TO for ON_HOVER, ON_PRESS or both from one local variant to siblings in the same set. These triggers revert when the gesture ends. Preserves unrelated reactions, skips exact matches and rejects conflicts before writing.",
+  inputSchema: designInputSchemas.addVariantInteractions
+}, designEdit("addVariantInteractions"));
 var bindableField = external_exports.enum([
   "cornerRadius",
   "topLeftRadius",

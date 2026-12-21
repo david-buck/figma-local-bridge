@@ -1210,6 +1210,29 @@ for (const dispatched of [false, true]) {
   });
 }
 
+test("design edits reject an old owner before forwarding and identify the target when a proxy reply is lost", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const capabilities = ["design-system-v1", "ordered-batch-v2"];
+  let commands = 0;
+  const proxy = vm.createContext({
+    initialBridgeRole: Promise.resolve(), bridgeRole: "proxy",
+    async ownerRequest(path) {
+      if (path === "/v1/status") return { bridge: { capabilities } };
+      commands++;
+      throw new Error("Lost owner response");
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("function needsDesignSystemTools("), source.indexOf("function sendLocalCommand(")) +
+    source.slice(source.indexOf("async function sendCommand("), source.indexOf("function output(")), proxy);
+  for (const name of ["setVariableMode", "setInstanceExposure", "addVariantInteractions", "queryPageNodes"]) {
+    await assert.rejects(proxy.sendCommand(name, { nodeIds: ["1:2"] }), /design-system-v2.*no command was sent/i);
+  }
+  assert.equal(commands, 0);
+  capabilities.push("design-system-v2");
+  await assert.rejects(proxy.sendCommand("setInstanceExposure", { instanceId: "1:2" }), /unknown.*1:2/);
+  assert.equal(commands, 1);
+});
+
 test("a proxy refuses an old owner before sending a tracked command", async () => {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
   for (const compatible of [false, true]) {

@@ -51,7 +51,9 @@ Reference boards and new canvas areas must use native Figma structure: create a 
 
 ### Build editable components
 
-Check that the MCP owner and the Figma development plugin both report 1.0.0 and advertise `design-system-v1` before using these commands. If either is stale, restart the MCP owner and reopen the plugin. Verify instances in Figma before describing them as linked components.
+Check that the MCP owner and the Figma development plugin report matching versions and both advertise `design-system-v1` before using these commands. If either is stale, restart the MCP owner and reopen the plugin. Verify instances in Figma before describing them as linked components.
+
+For `figma_set_variable_mode`, `figma_set_instance_exposure`, `figma_add_variant_interactions` and exact `nodeIds` reads with `figma_query_page_nodes`, check both capability lists for `design-system-v2`. Use standalone calls. Inspect explicit and resolved modes separately, follow exposed instance IDs on a placed instance at each level and verify hover and press reversion in Present. See the [design-system examples](../../docs/reference.md#modes-nested-instances-and-interactive-variants).
 
 1. Inspect existing components, variables and styles first. On an approved scratch page or duplicate, create only the missing tokens, text/paint/effect styles and auto-layout frames. Use semantic aliases for shared values. Bind them with `figma_bind_variables`.
 2. Convert sibling frames or groups with `figma_create_components`. Avoid targets inside components, sets or instances. For variants, give each sibling the same property names and a unique combination such as `Size=Small, State=Default`. Combine them with `figma_combine_as_variants`. Add TEXT, BOOLEAN or INSTANCE_SWAP properties with `figma_component_properties` and link each property to the actual layers in every relevant variant.

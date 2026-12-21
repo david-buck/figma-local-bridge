@@ -17,7 +17,7 @@
   },
   "scripts": {
     "build": "esbuild server.mjs --bundle --platform=node --format=esm --target=node20 --outfile=dist/server.mjs",
-    "check": "node --check server.mjs && node --check plugin/code.js && node --test test/server.test.mjs test/api-credentials.test.mjs test/plugin-logic.test.mjs test/credential-store.test.mjs test/plugin-ui.test.mjs test/batch-mcp.test.mjs",
+    "check": "node --check server.mjs && node --check plugin/code.js && node --test test/server.test.mjs test/api-credentials.test.mjs test/plugin-logic.test.mjs test/credential-store.test.mjs test/plugin-ui.test.mjs test/batch-mcp.test.mjs test/design-system-mcp.test.mjs",
     "prepare": "npm run build"
   },
   "dependencies": {

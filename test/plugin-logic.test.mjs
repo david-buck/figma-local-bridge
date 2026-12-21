@@ -2512,6 +2512,24 @@ test("the follow-up commands are reported as mutating only when they write", asy
   assert.equal(activityForCommand("getComponentKeys").mutating, false);
 });
 
+test("the plugin dispatcher validates design edits even without the MCP schemas", async () => {
+  const { execute, activityForCommand, figma } = await loadPluginHelpers();
+  let lookups = 0;
+  figma.getNodeByIdAsync = async () => { lookups++; };
+  for (const [name, input] of [
+    ["setVariableMode", { nodeId: "1:1", collectionId: "c" }],
+    ["setVariableMode", { nodeId: "1:1", collectionId: "c", modeId: false }],
+    ["setInstanceExposure", { componentId: "1:1", instanceId: "1:2", exposed: 1 }],
+    ["addVariantInteractions", { sourceId: "1:1", connections: [{ trigger: "MOUSE_ENTER", destinationId: "1:2" }] }],
+    ["addVariantInteractions", { sourceId: "1:1", connections: [{ trigger: "ON_PRESS", destinationId: "1:1" }] }],
+    ["addVariantInteractions", { sourceId: "1:1", connections: [{ trigger: "ON_PRESS", destinationId: "1:2", actions: [] }] }],
+  ]) {
+    assert.equal(activityForCommand(name).mutating, true);
+    await assert.rejects(execute(name, input), /fields|modeId|boolean|ON_PRESS/);
+  }
+  assert.equal(lookups, 0);
+});
+
 test("rename restores and verifies earlier names when a Figma setter rejects", async () => {
   const { execute, figma } = await loadPluginHelpers();
   const [a, b] = renameFixture(figma);

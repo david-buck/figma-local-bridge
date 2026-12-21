@@ -6,6 +6,8 @@ Use MCP tools to inspect and edit the Figma Design file open in Figma Desktop. A
 
 The bridge can read artboards and copy, inspect layout and design-system assets, audit text fit, export PNGs, and make controlled edits to native Figma nodes. It connects to one open Figma file at a time and never runs JavaScript supplied by an agent. See the [tool and workflow reference](docs/reference.md) for the full list.
 
+With `design-system-v2` on the bridge owner and plugin, you can [set or clear an explicit variable mode, expose nested instance properties and connect interactive variants](docs/reference.md#modes-nested-instances-and-interactive-variants). Use `figma_query_page_nodes` with exact `nodeIds` to inspect the result.
+
 ## Quick start
 
 1. Clone this repository or download a release ZIP. Node 20 or newer runs the included `dist/server.mjs`; a build is not required for the committed bundle.
