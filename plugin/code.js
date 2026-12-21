@@ -17,11 +17,26 @@ const mutatingCommands = new Set([
   "setInstanceProperties", "unbindVariables", "runBatch", ...designEdits,
 ]);
 
-function bridgeStatus(message, kind = "") {
-  figma.ui.postMessage({ type: "bridge-status", message, kind });
+function bridgeStatus(kind) {
+  figma.ui.postMessage({ type: "bridge-status", kind, pluginVersion });
+}
+
+// The file name is only for this panel. Some plugin contexts deny access
+// to the document name, even though the current page is readable.
+let lastFileName, lastPageName;
+function updatePanelContext() {
+  let fileName;
+  try { fileName = figma.root?.name?.trim(); } catch (_) {}
+  const pageName = figma.currentPage.name;
+  if (fileName === lastFileName && pageName === lastPageName) return;
+  lastFileName = fileName;
+  lastPageName = pageName;
+  figma.ui.postMessage({ type: "bridge-context", fileName, pageName });
 }
 
 function commandLabel(name) {
+  if (name === "moveResizeReparent") return "Adjust layer";
+  if (name === "prepareReviewData") return "Prepare review";
   const words = name
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .toLowerCase()
@@ -30,23 +45,99 @@ function commandLabel(name) {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+const readCommands = new Set([
+  "getSelection", "listPages", "navigateToPage", "queryPageNodes", "inspectCanvasLayout", "listArtboards",
+  "readFrameContent", "readCopy", "readSpreadContent", "prepareReviewData", "auditTextOverflow",
+  "exportFramePng", "screenshot", "setSelection", "readText", "listPageTokens", "listDesignSystemAssets",
+  "listFonts", "getComponentKeys",
+]);
+
 function activityForCommand(name) {
   const mutating = mutatingCommands.has(name);
+  if (!mutating && !readCommands.has(name)) return { label: "Bridge command", mutating };
   return { name, label: commandLabel(name), mutating };
 }
 
-function bridgeActivity(command, phase, ok, error) {
-  figma.ui.postMessage({
-    type: "bridge-activity",
-    phase,
-    ...activityForCommand(command.name),
-    ...(ok === undefined ? {} : { ok }),
-    ...(error ? { error: errorMessage(error) } : {}),
-  });
+// Summarise the returned result, never the requested inputs. Keep node names,
+// copy, paths, error details and image data out of the activity channel.
+function actionSummary({ name, label }, ok, result) {
+  const fallback = `${ok ? "Done" : "Failed"} · ${label}`;
+  const count = (verb, value, noun, plural = noun + "s") => {
+    const n = Array.isArray(value) ? value.length : value;
+    return Number.isSafeInteger(n) && n >= 0 ? `${verb} ${n} ${n === 1 ? noun : plural}` : fallback;
+  };
+  if (!result || typeof result !== "object") return fallback;
+  if (!ok) {
+    if (name === "runBatch") return count("Batch failed after", result.completed, "step");
+    if (result.partial) return count("Style failed after", result.completedNodeIds, "layer");
+    return fallback;
+  }
+  if (result.verificationComplete === false) return `${label} · Checks incomplete`;
+  if (result.undoWarning) return `${label} · Check undo`;
+  if (result.warning) return `${label} · Warning`;
+  switch (name) {
+    case "getSelection": return count("Read", result.selection, "selected layer");
+    case "setSelection": return count("Selected", result.selection, "layer");
+    case "listPages": return count("Listed", result, "page");
+    case "listArtboards": return count("Listed", result.count, "artboard");
+    case "queryPageNodes": return count("Read", result.count ?? result.nodes, "layer");
+    case "listFonts": return count("Listed", result, "font family", "font families");
+    case "listDesignSystemAssets": return count("Scanned", result.scan?.nodeCount, "layer");
+    case "getComponentKeys": return count("Looked up", result.count, "component");
+    case "readFrameContent": return count("Read", result.textCount, "text layer");
+    case "readCopy":
+    case "readSpreadContent": return count("Read copy from", result.frameCount, "frame");
+    case "prepareReviewData": return count("Prepared review for", result.content?.frameCount ?? (result.content?.frame ? 1 : undefined), "frame");
+    case "auditTextOverflow": return count("Text audit found", result.warningCount, "warning");
+    case "renameNodes": return count("Renamed", result.renamedCount, "layer");
+    case "updateText":
+    case "applyCopyUpdates": return count("Updated", result.mutatedNodeIds, "text layer");
+    case "archiveNodes": return count("Archived", result.archive?.archivedNodeIds, "layer");
+    case "composeFrame": return count("Composed frame with", result.elements, "element");
+    case "applyDesignStyle":
+    case "copyStyleFromNode": return count("Styled", result.mutatedNodeIds, "layer");
+    case "createColorTokens": return count("Set", result.colors, "color token");
+    case "createVariables": return count("Set", result.variables, "variable");
+    case "createTextStyles": return count("Set", result.styles, "text style");
+    case "createEffectStyles": return count("Set", result.styles, "effect style");
+    case "createPaintStyles": return count("Set", result.styles, "paint style");
+    case "bindVariables": return count("Bound", result.boundCount, "field");
+    case "unbindVariables": return count("Unbound", result.unboundCount, "field");
+    case "importSvgFiles": return count("Imported", result.importedCount, "SVG file");
+    case "createComponents": return count("Created", result.createdNodeIds, "component");
+    case "combineAsVariants": return count("Combined", result.variants, "variant");
+    case "setInstanceProperties": return count("Updated", result.updatedCount, "instance");
+    case "setDescription": return count("Set", result.updatedCount, "description");
+    case "runBatch": return count("Completed", result.completed, "batch step");
+    case "setVariableMode":
+      if (result.mutatedNodeIds?.length === 0) return "Variable mode unchanged";
+      if (result.explicitModeId === undefined) return fallback;
+      return result.explicitModeId === null ? "Cleared variable mode" : "Set variable mode";
+    case "setInstanceExposure":
+      if (result.mutatedNodeIds?.length === 0) return "Instance exposure unchanged";
+      if (typeof result.isExposedInstance !== "boolean") return fallback;
+      return result.isExposedInstance ? "Exposed nested instance" : "Removed instance exposure";
+    case "addVariantInteractions":
+      if (!Array.isArray(result.connections)) return fallback;
+      return count("Added", result.connections.filter((item) => item?.added === true), "variant interaction");
+    default: return fallback;
+  }
+}
+
+function bridgeActivity(command, phase, { startedAt, ok, result } = {}) {
+  const activity = activityForCommand(command.name);
+  const message = { type: "bridge-activity", phase, ...activity };
+  if (phase === "finish") {
+    message.ok = ok;
+    message.elapsedMs = Date.now() - startedAt;
+    message.warning = Boolean(result?.undoWarning || result?.warning || result?.verificationComplete === false);
+    message.summary = actionSummary(activity, ok, result);
+  }
+  figma.ui.postMessage(message);
 }
 
 function bridgeProgress(command, progress) {
-  figma.ui.postMessage({ type: "bridge-activity", phase: "progress", ...activityForCommand(command.name), progress });
+  figma.ui.postMessage({ type: "bridge-activity", phase: "progress", ...activityForCommand(command.name), progress: { percent: progress.percent } });
 }
 
 function errorMessage(error) {
@@ -160,21 +251,24 @@ function commitCommandUndo(name, result) {
 
 async function startBridge() {
   const generation = ++bridgeGeneration;
+  bridgeStatus("connecting");
+  updatePanelContext();
   while (generation === bridgeGeneration) {
     try {
       const sessionId = `figma-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      bridgeStatus("Connecting…");
       await bridgeRequest("/v1/connect", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ sessionId, clientId: bridgeClientId, info: bridgeContext() }),
       });
       figma.ui.postMessage({ type: "bridge-session", sessionId, clientId: bridgeClientId, bridgeUrl });
-      bridgeStatus(`Connected to local MCP bridge on “${figma.currentPage.name}”. Keep this plugin open.`, "connected");
+      bridgeStatus("connected");
       while (generation === bridgeGeneration) {
+        updatePanelContext();
         const message = await bridgeRequest(`/v1/poll${pollQuery(sessionId)}`);
         if (!message?.command || generation !== bridgeGeneration) continue;
         let result;
+        const startedAt = Date.now();
         bridgeActivity(message.command, "start");
         try {
           result = await executeWithHeartbeat(sessionId, message.command);
@@ -186,7 +280,7 @@ async function startBridge() {
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ sessionId, id: message.command.id, ok: false, error: errorMessage(error), info: bridgeContext() }),
           });
-          bridgeActivity(message.command, "finish", false, error);
+          bridgeActivity(message.command, "finish", { startedAt, ok: false });
           continue;
         }
         await bridgeRequest("/v1/result", {
@@ -194,15 +288,16 @@ async function startBridge() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ sessionId, id: message.command.id, ok: true, result, info: bridgeContext() }),
         });
-        bridgeActivity(message.command, "finish", result?.ok !== false, result?.failed?.error);
+        bridgeActivity(message.command, "finish", { startedAt, ok: result?.ok !== false, result });
       }
     } catch (error) {
       if (generation !== bridgeGeneration) return;
       if (isReplacementError(error)) {
-        bridgeStatus("Disconnected because another Figma file took over this bridge. Reload this plugin to reconnect here.", "waiting");
+        bridgeStatus("replaced");
         return;
       }
-      bridgeStatus(`Waiting for Codex bridge… (${errorMessage(error)})`, "waiting");
+      bridgeStatus("waiting");
+      updatePanelContext();
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
   }
@@ -4172,7 +4267,8 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   throw new Error(`Unsupported command: ${name}`);
 }
 
+figma.on?.("currentpagechange", updatePanelContext);
 figma.ui.onmessage = async (message) => {
   if (message.type === "start") startBridge();
-  if (message.type === "resize" && [250, 540].includes(message.height)) figma.ui.resize(380, message.height);
+  if (message.type === "resize" && [250, 600].includes(message.height)) figma.ui.resize(380, message.height);
 };
