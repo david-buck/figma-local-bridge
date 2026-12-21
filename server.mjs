@@ -19,9 +19,10 @@ const replacedSessionRetentionMs = 5 * 60_000;
 const proxyHealthIntervalMs = 2_000;
 const operationRetentionMs = 60 * 60_000;
 const operationHardTimeoutMs = 30 * 60_000;
-const bridgeVersion = "1.1.0";
+const bridgeVersion = "1.1.1";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -178,7 +179,10 @@ function bridgeStatusSnapshot() {
   return {
     connected: active.length === 1,
     activePluginCount: active.length,
-    bridge: { host, port, version: bridgeVersion, role: "owner", processId: process.pid, capabilities: [trackedCompositionCapability, "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"] },
+    bridge: {
+      host, port, version: bridgeVersion, role: "owner", processId: process.pid, parentProcessId: launchParentPid,
+      capabilities: [trackedCompositionCapability, ...sharedCapabilities],
+    },
     ...(session ? {
       plugin: {
         ...session.info,
@@ -676,7 +680,7 @@ function needsBatchV2(input) {
 
 function checkDesignPlugin(name, input, info) {
   if (needsDesignSystemV2(name, input) && !info?.capabilities?.includes("design-system-v2")) {
-    throw new Error("This command requires design-system-v2. Update and reopen the Figma plugin. No command was sent.");
+    throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks design-system-v2. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
   }
   if (name === "runBatch" && needsBatchV2(input) && !info?.capabilities?.includes("ordered-batch-v2")) {
     throw new Error("This batch requires ordered-batch-v2. Update and reopen the Figma plugin. No command was sent.");
@@ -781,20 +785,30 @@ async function ownerRequest(pathname, options = {}, timeoutMs = 5_000) {
 
 async function bridgeStatusForMcp() {
   await initialBridgeRole;
-  if (bridgeRole === "owner") {
-    return {
-      ...bridgeStatusSnapshot(),
-      mcpProcess: { role: "owner", processId: process.pid },
-    };
+  const role = bridgeRole;
+  const status = role === "owner" ? bridgeStatusSnapshot() : await proxyOwnerStatus();
+  const { bridge, plugin } = status;
+  const warnings = [];
+  const missing = (side) => sharedCapabilities.filter((cap) => !side.capabilities?.includes(cap));
+  const ownerMissing = missing(bridge);
+  if (role === "proxy" && (bridge.version !== bridgeVersion || ownerMissing.length)) {
+    const reason = ownerMissing.length ? `Owner lacks ${ownerMissing.join(", ")}.` : "Owner and proxy versions differ.";
+    warnings.push(`${reason} ${ownerRestartHint(bridge)}`);
   }
-  const status = await ownerRequest("/v1/status");
+  if (plugin) {
+    const pluginMissing = missing(plugin);
+    if (plugin.pluginVersion !== bridgeVersion || pluginMissing.length) {
+      const reason = pluginMissing.length ? `Plugin lacks ${pluginMissing.join(", ")}.` : "Plugin and MCP versions differ.";
+      warnings.push(`${reason} Reopen Local MCP Bridge in Figma from the matching manifest and check figma_bridge_status again.`);
+    }
+  }
   return {
     ...status,
     mcpProcess: {
-      role: "proxy",
-      processId: process.pid,
-      ownerProcessId: status.bridge?.processId,
+      role, version: bridgeVersion, processId: process.pid, parentProcessId: launchParentPid,
+      ...(role === "proxy" ? { ownerProcessId: bridge.processId } : {}),
     },
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -852,19 +866,39 @@ async function operationStatusForMcp(operationId, includeResult) {
   return response.operation;
 }
 
+function listenerCheck() {
+  return `On macOS, check the listener and parent PID with lsof -nP -R -iTCP:${port} -sTCP:LISTEN.`;
+}
+
+async function proxyOwnerStatus() {
+  try {
+    const status = await ownerRequest("/v1/status");
+    if (!status?.bridge || typeof status.bridge !== "object") throw new Error("Missing bridge status.");
+    return status;
+  } catch (error) {
+    throw new Error(`Cannot identify the Figma bridge owner at ${host}:${port}. ${error.message} ${listenerCheck()}`);
+  }
+}
+
+function ownerRestartHint(owner) {
+  return `Bridge owner PID ${owner.processId ?? "unknown"} on ${host}:${port} reports version ${owner.version ?? "unknown"}. ` +
+    `This MCP process is a proxy (PID ${process.pid}, version ${bridgeVersion}). Restarting only the proxy leaves the owner running. ` +
+    `${listenerCheck()} Restart the owning client's figma_local process using the updated build, then recheck figma_bridge_status.`;
+}
+
 async function requireDesignOwner(name, input) {
   const v2 = needsDesignSystemV2(name, input);
   if (!v2 && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
-  const status = await ownerRequest("/v1/status");
+  const status = await proxyOwnerStatus();
   const capability = name === "runBatch" ? (needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1")
     : v2 ? "design-system-v2" : "design-system-v1";
-  if (!status.bridge?.capabilities?.includes(capability)) throw new Error(`Restart the MCP bridge owner using the updated build with ${capability}. No command was sent.`);
+  if (!status.bridge.capabilities?.includes(capability)) throw new Error(`Owner lacks ${capability}. ${ownerRestartHint(status.bridge)} No command was sent.`);
   if (v2 && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
-  const status = await ownerRequest("/v1/status");
+  const status = await proxyOwnerStatus();
   if (!status.bridge?.capabilities?.includes(trackedCompositionCapability)) {
-    const error = new Error("The running bridge owner does not support tracked compositions. Restart the MCP bridge processes using the updated build before composing; no command was sent.");
+    const error = new Error(`The running bridge owner does not support tracked compositions. ${ownerRestartHint(status.bridge)} No command was sent.`);
     error.code = "BRIDGE_UPDATE_REQUIRED";
     throw error;
   }
@@ -1776,7 +1810,7 @@ const server = new McpServer(
 
 server.registerTool("figma_bridge_status", {
   title: "Figma local bridge status",
-  description: "Check whether exactly one Figma local bridge plugin is connected, including bridge/plugin versions, current Figma page, selection count, last heartbeat, and in-flight command count.",
+  description: "Check the listening bridge owner PID and port, this MCP process (owner or proxy), plugin connection, versions, capabilities and mismatch warnings. Confirm the current Figma page, last heartbeat and in-flight commands.",
   inputSchema: {},
 }, async () => {
   try { return output(await bridgeStatusForMcp()); } catch (error) { return failure(error); }
@@ -1946,7 +1980,7 @@ const queryPageNodesSchema = z.object({
   limit: z.number().int().min(1).max(1_000).default(250),
   includeHierarchy: z.boolean().default(false).describe("Return the top-level page tree rather than a flat filtered result."),
   maxDepth: z.number().int().min(0).max(20).default(4).describe("Maximum child depth when includeHierarchy is true."),
-  nodeIds: z.array(nodeId).min(1).max(10).optional().describe("Inspect these exact current-page IDs for instance exposure and variant interactions. Omit filters and hierarchy."),
+  nodeIds: z.array(nodeId).min(1).max(10).optional().describe("Read exact current-page IDs for variant siblings, hover/press reactions or instance exposure paths. Omit filters and hierarchy."),
   collectionId: tokenId.optional().describe("With nodeIds, also read explicit and resolved mode IDs for this collection."),
 }).refine(({ nodeIds, collectionId, selector, query, nodeTypes, includeHierarchy, limit }) =>
   nodeIds ? !selector && !query && !nodeTypes && !includeHierarchy && nodeIds.length <= limit && new Set(nodeIds).size === nodeIds.length
@@ -1954,7 +1988,8 @@ const queryPageNodesSchema = z.object({
 
 server.registerTool("figma_query_page_nodes", {
   title: "Query Figma page nodes",
-  description: "List nodes on the active Figma page with stable IDs, bounds, parent hierarchy, and concise visual/text style metadata. Filter by selector, query or nodeTypes. Use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (up to 10) and optional collectionId for compact design-system readback, including exposedInstances on real instances.",
+  description: "Read page nodes by selector, query or nodeTypes, or use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (1–10) to inspect component set variants, hover/press reactions and conflicts, or follow exposedInstances on placed instances via mainComponentId, exposureOwner and propertyKeys. Add collectionId for explicit and resolved modes. Read before retrying a design edit.",
+  annotations: { readOnlyHint: true },
   inputSchema: queryPageNodesSchema,
 }, async (input) => {
   try {
@@ -2681,19 +2716,35 @@ const exposureFields = {
 const inspectedNode = namedNode.extend({
   type: z.string().min(1).max(60), collectionId: tokenId.optional(), ...modeState.partial().shape,
 });
+const inspectedInteraction = variantConnection.extend({
+  destinationId: nodeId.nullable(),
+  actionForm: z.enum(["none", "action", "actions", "both"]), actionCount: z.number().int().nonnegative(),
+  flags: z.strictObject({
+    preserveScrollPosition: z.boolean(), resetScrollPosition: z.boolean(),
+    resetVideoPosition: z.boolean(), resetInteractiveComponents: z.boolean(),
+  }).partial().optional(),
+  duplicate: z.literal(true).optional(),
+  issue: z.enum(["invalid-reaction", "multiple-actions", "not-change-to", "invalid-destination", "non-instant", "non-default-fields"]).optional(),
+}).refine((item) => item.destinationId === null ? !!item.issue :
+  !item.issue && item.actionCount === 1 && item.actionForm !== "none" && !Object.values(item.flags ?? {}).some(Boolean));
 const inspectedNodes = z.strictObject({
   page: namedNode, count: z.number().int().min(1).max(10),
   nodes: z.array(z.union([
     inspectedNode.extend({
       type: z.literal("INSTANCE"), ...exposureFields,
+      mainComponentId: nodeId.nullable(),
+      exposureOwner: z.strictObject({ id: nodeId, type: z.enum(["COMPONENT", "COMPONENT_SET", "INSTANCE"]) }).nullable(),
       propertyCount: z.number().int().nonnegative(), propertyKeys: z.array(z.string().max(300)).max(20),
+    }),
+    inspectedNode.extend({
+      type: z.literal("COMPONENT_SET"), variantCount: z.number().int().nonnegative(), variants: z.array(namedNode).max(10),
     }),
     inspectedNode.extend({
       type: z.literal("COMPONENT"), componentSetId: nodeId, reactionCount: z.number().int().nonnegative(),
       interactionCount: z.number().int().nonnegative(),
-      interactions: z.array(variantConnection.extend({ destinationId: nodeId.nullable() })).max(10),
+      interactions: z.array(inspectedInteraction).max(10),
     }),
-    inspectedNode.refine((node) => node.type !== "INSTANCE"),
+    inspectedNode.refine((node) => !["INSTANCE", "COMPONENT_SET"].includes(node.type)),
   ])).min(1).max(10),
 });
 
@@ -2706,7 +2757,8 @@ function requireDesignNodes(input, reply) {
     if (input.collectionId && (node.explicitModeId === undefined || node.resolvedModeId === undefined ||
         (node.explicitModeId !== null && node.explicitModeId !== node.resolvedModeId))) invalid();
     if (node.type === "INSTANCE" && (node.exposedInstances.length !== Math.min(10, node.exposedInstanceCount) ||
-        node.propertyKeys.length > node.propertyCount)) invalid();
+        node.propertyKeys.length > node.propertyCount || node.exposureOwner?.id === node.id)) invalid();
+    if (node.type === "COMPONENT_SET" && node.variants.length !== Math.min(10, node.variantCount)) invalid();
     if (node.interactions && (node.interactions.length !== Math.min(10, node.interactionCount) ||
         node.interactionCount > node.reactionCount)) invalid();
   }
@@ -2714,9 +2766,11 @@ function requireDesignNodes(input, reply) {
 }
 
 const designResultSchemas = {
-  setVariableMode: designResult.extend({ nodeId, collectionId: tokenId, previous: modeState, ...modeState.shape }),
+  setVariableMode: designResult.extend({
+    nodeId, collectionId: tokenId, collectionModeCount: z.number().int().positive(), previous: modeState, ...modeState.shape,
+  }),
   setInstanceExposure: designResult.extend({
-    componentId: nodeId, instanceId: nodeId, previous: z.boolean(), ...exposureFields,
+    componentId: nodeId, instanceId: nodeId, previous: z.boolean(), exposedInstancesOf: nodeId, ...exposureFields,
   }),
   addVariantInteractions: designResult.extend({
     sourceId: nodeId, componentSetId: nodeId, reactionCount: z.number().int().positive(),
@@ -2738,8 +2792,11 @@ function designEdit(name) {
         if (result.collectionId !== input.collectionId || result.explicitModeId !== input.modeId ||
             (input.modeId !== null && result.resolvedModeId !== input.modeId)) invalid();
         changed = result.previous.explicitModeId !== input.modeId;
+        if (result.collectionModeCount === 1) {
+          result.modeNote = "This collection has one mode. To test switching, bind a visible fill to a variable with distinct values in two modes.";
+        }
       } else if (name === "setInstanceExposure") {
-        if (result.componentId !== input.componentId || result.isExposedInstance !== input.exposed ||
+        if (result.componentId !== input.componentId || result.exposedInstancesOf !== target || result.isExposedInstance !== input.exposed ||
             result.exposedInstances.length !== Math.min(result.exposedInstanceCount, 10)) invalid();
         changed = result.previous !== input.exposed;
       } else {
@@ -2755,19 +2812,19 @@ function designEdit(name) {
 
 server.registerTool("figma_set_variable_mode", {
   title: "Set or clear a node's explicit variable mode",
-  description: "Set an explicit mode on one current-page node. Use collection and mode IDs from figma_list_design_system_assets. Pass modeId null to resume inheritance. Returns previous and current explicitModeId and resolvedModeId for this collection.",
+  description: "Set a current-page node's explicit mode or pass modeId null to resume inheritance. Use IDs from figma_list_design_system_assets. Returns collectionModeCount and previous/current explicitModeId and resolvedModeId. To test switching, check a bound fill and read parent and child with figma_query_page_nodes using nodeIds and collectionId.",
   inputSchema: designInputSchemas.setVariableMode,
 }, designEdit("setVariableMode"));
 
 server.registerTool("figma_set_instance_exposure", {
   title: "Expose or hide nested instance properties",
-  description: "Set isExposedInstance inside the nearest local main component or variant. Use exposed=false to unexpose. Cannot cross another instance. Returns the target's own exposedInstances. Inspect a placed instance of the owner with figma_query_page_nodes and nodeIds to see its exposed children.",
+  description: "Set the definition layer's isExposedInstance inside its nearest local main component or variant. Use exposed=false to unexpose. Cannot cross another instance. exposedInstancesOf identifies whose exposedInstances are listed. An empty list on the edited layer is valid. Verify separately with figma_query_page_nodes using nodeIds of a placed instance of the owner, then its exposed children.",
   inputSchema: designInputSchemas.setInstanceExposure,
 }, designEdit("setInstanceExposure"));
 
 server.registerTool("figma_add_variant_interactions", {
   title: "Add hover or press interactions between Figma variants",
-  description: "Add an instant CHANGE_TO for ON_HOVER, ON_PRESS or both from one local variant to siblings in the same set. These triggers revert when the gesture ends. Preserves unrelated reactions, skips exact matches and rejects conflicts before writing.",
+  description: "Add an instant CHANGE_TO for ON_HOVER, ON_PRESS or both from one local variant to siblings in the same set. Preserves unrelated reactions, skips equivalent actions and rejects conflicts before writing. Inspect the source with figma_query_page_nodes and nodeIds before retrying. Verify reversion in Present.",
   inputSchema: designInputSchemas.addVariantInteractions,
 }, designEdit("addVariantInteractions"));
 
@@ -2886,7 +2943,7 @@ const createComponentsSchema = z.object({
 
 server.registerTool("figma_create_components", {
   title: "Convert Figma frames into components",
-  description: "Convert existing current-page frames (or groups) into components in place, keeping their position and children; an imported SVG frame or group is enough, it needs no auto-layout. Optional names rename each result. Checks all targets first, including ancestry under instances, components, sets or another target. If a native conversion later fails, inspect the reported IDs before continuing. Max 100.",
+  description: "Convert up to 100 current-page frames or groups in place, including imported SVGs. Checks all targets first, including ancestry under instances, components, sets or another target. Conversion can replace node IDs. Use returned createdNodeIds in input order, or reference the createComponents step with from in a batch. Inspect reported IDs after a partial failure.",
   inputSchema: createComponentsSchema,
 }, async (input) => {
   for (const field of ["names", "descriptions", "descriptionMarkdowns"]) {

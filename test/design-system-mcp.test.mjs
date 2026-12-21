@@ -56,6 +56,9 @@ test("new MCP schemas reject ambiguous, over-limit and arbitrary inputs before d
   }
   const { tools } = await h.list();
   for (const name of [mode, expose, interact]) assert.ok(tools.some((tool) => tool.name === name));
+  const inspector = tools.find((tool) => tool.name === query);
+  assert.equal(inspector.annotations.readOnlyHint, true);
+  assert.match(inspector.description, /nodeIds.*variants.*reactions.*exposedInstances/);
   for (const [name, input] of [
     [mode, { nodeId: "1:1", collectionId }], [mode, { ...setMode, collectionId: " " }],
     [mode, { ...setMode, modeId: "" }], [mode, { ...setMode, clear: true }],
@@ -105,13 +108,29 @@ function modes(h) {
     },
   });
   Object.defineProperty(node, "resolvedVariableModes", { get() { return { ...parent.resolvedVariableModes, ...this.explicitVariableModes }; } });
-  return { parent, node, writes, args: { nodeId: node.id, collectionId, modeId: light } };
+  return { parent, node, writes, collection, args: { nodeId: node.id, collectionId, modeId: light } };
 }
+
+test("setting the sole available mode reports the limitation separately from a bad mode ID", async (t) => {
+  const h = await fixture(t);
+  const { collection, parent, args, writes } = modes(h);
+  collection.modes = [{ modeId: light }];
+  parent.explicitVariableModes = {};
+  parent.resolvedVariableModes = { [collectionId]: light };
+  const result = await ok(h, mode, args);
+  assert.equal(result.collectionModeCount, 1);
+  assert.match(result.modeNote, /one mode.*visible fill.*two modes/);
+  assert.equal(result.previous.resolvedModeId, result.resolvedModeId);
+  await fails(h, mode, { ...args, modeId: dark }, /does not belong/);
+  assert.deepEqual(writes, [light]);
+});
 
 test("mode reads distinguish explicit values from inheritance and clear with the collection object", async (t) => {
   const h = await fixture(t, { proxy: true });
   const { node, parent, args, writes } = modes(h);
   const result = await ok(h, mode, args);
+  assert.equal(result.collectionModeCount, 2);
+  assert.equal(result.modeNote, undefined);
   assert.deepEqual(result.previous, { explicitModeId: null, resolvedModeId: dark });
   assert.deepEqual([result.explicitModeId, result.resolvedModeId], [light, light]);
   assert.deepEqual(result.mutatedNodeIds, [node.id]);
@@ -178,17 +197,23 @@ test("exposure edits the primary instance inside each definition and reads real 
   assert.equal(inner.layer.isExposedInstance, true);
   assert.deepEqual(result.mutatedNodeIds, [inner.layer.id]);
   assert.deepEqual(result.exposedInstances, []);
+  assert.equal(result.exposedInstancesOf, inner.layer.id);
+  const [owner, definition] = await h.read([h.main.id, inner.layer.id]);
+  assert.equal(owner.exposedInstances, undefined);
+  assert.deepEqual(definition.exposureOwner, { id: h.main.id, type: "COMPONENT" });
   const second = await ok(h, expose, outer.args);
   assert.deepEqual(second.exposedInstances.map((n) => n.id), [nestedInDefinition.id]);
   assert.deepEqual((await ok(h, expose, outer.args)).mutatedNodeIds, []);
 
-  const consumer = h.add("INSTANCE", undefined, { isExposedInstance: false, componentProperties: {} });
-  const row = h.add("INSTANCE", consumer, { isExposedInstance: true, componentProperties: {} });
+  const consumer = h.add("INSTANCE", undefined, { isExposedInstance: false, componentProperties: {}, getMainComponentAsync: async () => variant });
+  const row = h.add("INSTANCE", consumer, { isExposedInstance: true, componentProperties: {}, getMainComponentAsync: async () => h.main });
   const label = h.add("INSTANCE", row, { isExposedInstance: true, exposedInstances: [],
     componentProperties: { "Label#1:1": { type: "TEXT", value: "private text" } } });
   consumer.exposedInstances = [row];
   row.exposedInstances = [label];
   const read = await h.read([consumer.id, row.id, label.id]);
+  assert.deepEqual(read.map((n) => n.mainComponentId), [variant.id, h.main.id, null]);
+  assert.deepEqual(read.map((n) => n.exposureOwner), [null, { id: consumer.id, type: "INSTANCE" }, { id: row.id, type: "INSTANCE" }]);
   assert.deepEqual(read.map((n) => n.exposedInstances.map((item) => item.id)), [[row.id], [label.id], []]);
   assert.deepEqual(read.map((n) => n.propertyKeys), [[], [], ["Label#1:1"]]);
   assert.doesNotMatch(JSON.stringify(read), /private text/);
@@ -293,14 +318,21 @@ test("a single async write appends both temporary CHANGE_TO actions, preserves o
     reaction("ON_HOVER", over.id), reaction("ON_PRESS", down.id)]]);
   // The API may mirror the first action and reorder object fields on read.
   const exact = source.reactions[2];
+  exact.actions[0].resetVideoPosition = false;
   exact.action = { transition: null, destinationId: over.id, navigation: "CHANGE_TO", type: "NODE" };
+  const press = source.reactions[3];
+  source.reactions[3] = { trigger: press.trigger, action: press.actions[0] };
   const retry = await ok(h, interact, args);
   assert.deepEqual(retry.mutatedNodeIds, []);
   assert.deepEqual(retry.connections.map((c) => c.added), [false, false]);
   assert.equal(writes.length, 1);
   assert.equal(h.undo, 1);
-  const [read] = await h.read([source.id]);
-  assert.deepEqual(read.interactions, args.connections);
+  const [read, siblings] = await h.read([source.id, set.id]);
+  assert.deepEqual(siblings.variants.map((n) => n.id), [source.id, over.id, down.id]);
+  assert.deepEqual(read.interactions, [
+    { ...args.connections[0], actionForm: "both", actionCount: 1, flags: { resetVideoPosition: false } },
+    { ...args.connections[1], actionForm: "action", actionCount: 1 },
+  ]);
   assert.doesNotMatch(JSON.stringify([result, read]), /private|ON_CLICK|ON_DRAG/);
   source.reactions = [exact];
   const partial = await ok(h, interact, args);
@@ -333,7 +365,8 @@ test("a conflicting second trigger rejects the entire request, including close b
   const action = press.actions[0];
   for (const conflicts of [
     [reaction("ON_PRESS", over.id)], [press, press], [{ ...press, action: { type: "CLOSE" } }],
-    [{ trigger: press.trigger, action }],
+    [{ trigger: press.trigger, action: { ...action, resetScrollPosition: true } }],
+    [{ trigger: press.trigger, action, actions: [] }],
     [{ ...press, actions: [action, { type: "BACK" }] }], [{ ...press, actions: [{ ...action, navigation: "NAVIGATE" }] }],
     [{ ...press, actions: [{ ...action, resetInteractiveComponents: true }] }],
     [{ ...press, actions: [{ ...action, transition: { type: "DISSOLVE", duration: 0.2, easing: { type: "LINEAR" } } }] }],
@@ -379,6 +412,7 @@ test("the MCP rejects inconsistent success replies and preserves IDs on an undo 
   for (const [name, args, alter] of [
     [mode, edit.args, (r) => { r.explicitModeId = null; }],
     [expose, nestedEdit.args, (r) => { r.componentId = h.icon.id; }],
+    [expose, nestedEdit.args, (r) => { r.exposedInstancesOf = h.main.id; }],
     [interact, connections.args, (r) => { r.connections[0].added = r.connections[1].added = false; }],
   ]) {
     h.alterReply = alter;
@@ -394,13 +428,16 @@ test("the MCP rejects inconsistent success replies and preserves IDs on an undo 
 test("targeted inspection bounds the summaries and rejects unrelated, oversized or incomplete readback", async (t) => {
   const h = await fixture(t);
   const { layer } = nested(h);
-  const { source, over } = variants(h);
+  const { source, set, over } = variants(h);
   layer.componentProperties = Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["Key#" + i, { value: "private value" }]));
+  for (let i = 0; i < 12; i++) h.add("COMPONENT", set);
   source.reactions = [other, ...Array.from({ length: 25 }, () => reaction("ON_HOVER", over.id))];
-  const nodeIds = [layer.id, source.id];
+  const nodeIds = [layer.id, source.id, set.id];
   const nodes = await h.read(nodeIds);
   assert.deepEqual([nodes[0].propertyCount, nodes[0].propertyKeys.length], [40, 20]);
   assert.deepEqual([nodes[1].reactionCount, nodes[1].interactionCount, nodes[1].interactions.length], [26, 25, 10]);
+  assert.ok(nodes[1].interactions.every((item) => item.duplicate));
+  assert.deepEqual([nodes[2].variantCount, nodes[2].variants.length], [15, 10]);
   assert.doesNotMatch(JSON.stringify(nodes), /private/);
   for (const alter of [
     (r) => r.nodes.reverse(),
@@ -408,6 +445,9 @@ test("targeted inspection bounds the summaries and rejects unrelated, oversized 
     (r) => { r.nodes[1].reactions = [other]; },
     (r) => { r.nodes[0].propertyKeys.push("extra"); },
     (r) => { r.nodes[1].interactions.pop(); },
+    (r) => { r.nodes[1].interactions[0].flags = { resetInteractiveComponents: true }; },
+    (r) => { r.nodes[1].interactions[0].action = other.actions[0]; },
+    (r) => { r.nodes[2].variants.pop(); },
   ]) {
     h.alterReply = alter;
     await fails(h, query, { nodeIds }, /inconsistent design-system inspection/i);

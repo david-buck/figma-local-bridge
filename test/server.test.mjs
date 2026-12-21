@@ -365,6 +365,9 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   assert.equal(status.connected, true);
   assert.equal(status.plugin.pageName, "Campaign");
   assert.equal(status.mcpProcess.role, "owner");
+  assert.equal(status.mcpProcess.version, packageVersion);
+  assert.equal(status.bridge.parentProcessId, process.pid);
+  assert.match(status.warnings.join(" "), /Plugin lacks design-system-v2.*Reopen Local MCP Bridge/);
 
   const proxyChild = spawn(process.execPath, [new URL(process.env.FIGMA_TEST_BUNDLED === "1" ? "../dist/server.mjs" : "../server.mjs", import.meta.url).pathname], {
     cwd: new URL("../..", import.meta.url).pathname,
@@ -396,6 +399,9 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   assert.equal(proxyStatus.connected, true);
   assert.equal(proxyStatus.mcpProcess.role, "proxy");
   assert.equal(proxyStatus.mcpProcess.ownerProcessId, child.pid);
+  assert.equal(proxyStatus.mcpProcess.version, packageVersion);
+  assert.equal(proxyStatus.mcpProcess.parentProcessId, process.pid);
+  assert.equal(proxyStatus.bridge.port, port);
 
   async function serveOne(expectedName, createResult) {
     while (true) {
@@ -1210,14 +1216,53 @@ for (const dispatched of [false, true]) {
   });
 }
 
+const proxyProcess = {
+  host: "127.0.0.1", port: 3846, process: { pid: 501 }, launchParentPid: 500,
+  bridgeVersion: "current", initialBridgeRole: Promise.resolve(), bridgeRole: "proxy",
+};
+
+test("status distinguishes a stale listener from a stale plugin, even on matching versions", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const capabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"];
+  const bridge = { role: "owner", processId: 101, version: "current", capabilities };
+  const plugin = { pluginVersion: "current", capabilities };
+  const proxy = vm.createContext({
+    ...proxyProcess, sharedCapabilities: capabilities,
+    async ownerRequest(path) {
+      assert.equal(path, "/v1/status");
+      return { bridge, connected: true, plugin };
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("async function bridgeStatusForMcp("), source.indexOf("function output(")), proxy);
+  const healthy = await proxy.bridgeStatusForMcp();
+  assert.equal(healthy.warnings, undefined);
+  assert.deepEqual({ ...healthy.mcpProcess }, { role: "proxy", processId: 501, parentProcessId: 500, ownerProcessId: 101, version: "current" });
+  bridge.capabilities = capabilities.filter((c) => c !== "design-system-v2");
+  const stale = await proxy.bridgeStatusForMcp();
+  assert.equal(stale.connected, true);
+  assert.equal(stale.warnings.length, 1);
+  assert.match(stale.warnings[0], /Owner lacks design-system-v2.*PID 101.*127\.0\.0\.1:3846.*proxy.*PID 501.*lsof.*Restart the owning client/);
+  bridge.capabilities = capabilities;
+  bridge.version = "old";
+  assert.match((await proxy.bridgeStatusForMcp()).warnings[0], /versions differ.*version old.*version current/);
+  bridge.version = "current";
+  plugin.pluginVersion = "old";
+  assert.match((await proxy.bridgeStatusForMcp()).warnings[0], /Plugin and MCP versions differ.*Reopen/);
+  plugin.pluginVersion = "current";
+  plugin.capabilities = [];
+  assert.match((await proxy.bridgeStatusForMcp()).warnings[0], /Plugin lacks .*design-system-v2.*Reopen/);
+  proxy.ownerRequest = async () => ({});
+  await assert.rejects(proxy.bridgeStatusForMcp(), /127\.0\.0\.1:3846.*lsof/);
+});
+
 test("design edits reject an old owner before forwarding and identify the target when a proxy reply is lost", async () => {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
   const capabilities = ["design-system-v1", "ordered-batch-v2"];
   let commands = 0;
   const proxy = vm.createContext({
-    initialBridgeRole: Promise.resolve(), bridgeRole: "proxy",
+    ...proxyProcess,
     async ownerRequest(path) {
-      if (path === "/v1/status") return { bridge: { capabilities } };
+      if (path === "/v1/status") return { bridge: { capabilities, processId: 101, version: "old" } };
       commands++;
       throw new Error("Lost owner response");
     },
@@ -1225,7 +1270,7 @@ test("design edits reject an old owner before forwarding and identify the target
   vm.runInContext(source.slice(source.indexOf("function needsDesignSystemTools("), source.indexOf("function sendLocalCommand(")) +
     source.slice(source.indexOf("async function sendCommand("), source.indexOf("function output(")), proxy);
   for (const name of ["setVariableMode", "setInstanceExposure", "addVariantInteractions", "queryPageNodes"]) {
-    await assert.rejects(proxy.sendCommand(name, { nodeIds: ["1:2"] }), /design-system-v2.*no command was sent/i);
+    await assert.rejects(proxy.sendCommand(name, { nodeIds: ["1:2"] }), /design-system-v2.*PID 101.*:3846.*version old.*proxy.*lsof.*no command was sent/i);
   }
   assert.equal(commands, 0);
   capabilities.push("design-system-v2");
@@ -1238,7 +1283,7 @@ test("a proxy refuses an old owner before sending a tracked command", async () =
   for (const compatible of [false, true]) {
     const requests = [];
     const sandbox = {
-      initialBridgeRole: Promise.resolve(), bridgeRole: "proxy",
+      ...proxyProcess,
       trackedCompositionCapability: "tracked-composition-v1",
       async ownerRequest(path, options) {
         requests.push({ path, options });

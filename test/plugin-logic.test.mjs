@@ -1216,6 +1216,42 @@ test("bindVariables binds scalar, corner and paint fields and reports them", asy
   assert.equal(text.boundVariables.fontSize.id, size.id);
 });
 
+test("a bound fill can inherit, override and resume its parent's mode in a two-mode fixture", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const state = variablesFixture(figma);
+  const { collection, variables } = await execute("createVariables", {
+    collectionName: "Scratch", modes: ["Light", "Dark"],
+    variables: [{ name: "Swatch", type: "COLOR", values: { Light: "#FFFFFF", Dark: "#111111" } }],
+  });
+  const collectionId = collection.id;
+  const [light, dark] = collection.modes.map((mode) => mode.modeId);
+  figma.variables.getVariableCollectionByIdAsync = async (id) => state.collections.find((c) => c.id === id);
+  const child = bindableNode("5:2");
+  const parent = bindableNode("5:1", { children: [child] });
+  child.parent = parent;
+  const page = configurePage(figma, [parent]);
+  figma.getNodeByIdAsync = async (id) => page.findOne((node) => node.id === id);
+  for (const node of [parent, child]) {
+    node.explicitVariableModes = {};
+    node.setExplicitVariableModeForCollection = (c, id) => { node.explicitVariableModes[c.id] = id; };
+    node.clearExplicitVariableModeForCollection = (c) => { delete node.explicitVariableModes[c.id]; };
+    Object.defineProperty(node, "resolvedVariableModes", { get: () => ({
+      [collectionId]: light, ...node.parent.resolvedVariableModes, ...node.explicitVariableModes,
+    }) });
+  }
+  await execute("bindVariables", { bindings: [{ nodeId: child.id, field: "fills", variableId: variables[0].id }] });
+  const set = (node, modeId) => execute("setVariableMode", { nodeId: node.id, collectionId, modeId });
+  const read = async () => plain((await execute("queryPageNodes", { nodeIds: [parent.id, child.id], collectionId }))
+    .nodes.map(({ explicitModeId, resolvedModeId }) => [explicitModeId, resolvedModeId]));
+  assert.equal((await set(parent, dark)).collectionModeCount, 2);
+  assert.deepEqual(await read(), [[dark, dark], [null, dark]]);
+  await set(child, light);
+  assert.deepEqual(await read(), [[dark, dark], [light, light]]);
+  await set(child, null);
+  assert.deepEqual(await read(), [[dark, dark], [null, dark]]);
+  assert.equal(child.fills[0].boundVariables.color.id, variables[0].id);
+});
+
 for (const [label, bindings, pattern] of [
   ["a variable of the wrong type", (ids) => [{ nodeId: "5:1", field: "itemSpacing", variableId: ids.radius }, { nodeId: "5:1", field: "fills", variableId: ids.radius }], /needs a COLOR variable/],
   ["a text-only field on a frame", (ids) => [{ nodeId: "5:1", field: "itemSpacing", variableId: ids.radius }, { nodeId: "5:1", field: "fontSize", variableId: ids.radius }], /text nodes only/],
@@ -1476,6 +1512,13 @@ test("createComponents converts frames in place, applies names, and validates th
   inner.parent = outer;
   const converted = plain(await execute("createComponents", { nodeIds: ["7:1", "7:2"], names: ["Type=Primary", " Type=Secondary "] }));
   assert.deepEqual(converted.createdNodeIds, ["7:1-c", "7:2-c"]);
+  assert.deepEqual(converted.components.map((node) => node.id), converted.createdNodeIds);
+  figma.getNodeByIdAsync = async (id) => page.findOne((node) => node.id === id);
+  const stale = /7:1 .*createdNodeIds.*createComponents.*"from"/;
+  await assert.rejects(execute("createComponentInstance", { componentId: "7:1" }), stale);
+  await assert.rejects(execute("queryPageNodes", { nodeIds: ["7:1"] }), stale);
+  await assert.rejects(execute("componentProperties", { nodeId: "7:1" }), stale);
+  assert.deepEqual(plain((await execute("queryPageNodes", { nodeIds: converted.createdNodeIds })).nodes.map((n) => n.id)), converted.createdNodeIds);
   assert.deepEqual(page.children.slice(0, 2).map((node) => [node.type, node.name, node.x]), [["COMPONENT", "Type=Primary", 10], ["COMPONENT", "Type=Secondary", 200]]);
   const failures = [
     [["7:4", "7:3"], undefined, /only frames and groups/],
@@ -2149,6 +2192,104 @@ function variantSetFixture(figma) {
   return { page, set, variants, instances };
 }
 
+const offFlags = { preserveScrollPosition: false, resetVideoPosition: false, resetScrollPosition: false, resetInteractiveComponents: false };
+
+function interactionFixture(figma) {
+  const { set, variants } = variantSetFixture(figma);
+  const [source, over, down] = variants;
+  const foreign = { trigger: { type: "ON_CLICK" }, actions: [
+    { type: "URL", url: "https://example.org/private" }, { type: "BACK" },
+  ] };
+  source.reactions = [foreign];
+  const writes = [];
+  source.setReactionsAsync = async (value) => {
+    writes.push(plain(value));
+    source.reactions = plain(value).map((record) => {
+      if (record.trigger.type === "ON_CLICK") return record;
+      const action = { ...record.actions[0], ...offFlags };
+      return record.trigger.type === "ON_HOVER" ? { ...record, action: record.actions[0], actions: [action] }
+        : { trigger: record.trigger, action };
+    });
+  };
+  const args = { sourceId: source.id, connections: [
+    { trigger: "ON_HOVER", destinationId: over.id }, { trigger: "ON_PRESS", destinationId: down.id },
+  ] };
+  return { set, source, foreign, args, writes };
+}
+
+test("variant readback, retry and appending a missing edge agree on serialized defaults and legacy actions", async () => {
+  const { execute, figma, activityForCommand } = await loadPluginHelpers();
+  const { set, source, foreign, args, writes } = interactionFixture(figma);
+  const add = (input = args) => execute("addVariantInteractions", input);
+  const first = await add();
+  assert.deepEqual(plain(first.mutatedNodeIds), [source.id]);
+  assert.deepEqual(plain(first.connections.map((item) => item.added)), [true, true]);
+  assert.deepEqual(writes[0][0], foreign);
+  const retry = await add();
+  assert.deepEqual(plain(retry.mutatedNodeIds), []);
+  assert.deepEqual(plain(retry.connections.map((item) => item.added)), [false, false]);
+  assert.equal(activityForCommand("queryPageNodes").mutating, false);
+  const read = plain(await execute("queryPageNodes", { nodeIds: [set.id, source.id] }));
+  assert.deepEqual(read.nodes[0].variants.map((n) => n.id), set.children.map((n) => n.id));
+  assert.equal(read.nodes[0].variantCount, 4);
+  assert.deepEqual(read.nodes[1].interactions, args.connections.map((item, i) => ({
+    ...item, actionCount: 1, actionForm: i ? "action" : "both", flags: offFlags,
+  })));
+  assert.doesNotMatch(JSON.stringify(read), /private|URL|ON_CLICK/);
+  assert.equal(writes.length, 1);
+  const press = source.reactions.pop();
+  source.reactions = [foreign, press];
+  assert.deepEqual(plain((await add()).connections.map((item) => item.added)), [true, false]);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1].slice(0, 2), [foreign, { trigger: press.trigger, actions: [press.action] }]);
+});
+
+test("variant diagnostics refuse non-default flags, inconsistent mirrors and foreign actions without disclosing payloads", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const { source, foreign, args, writes } = interactionFixture(figma);
+  const trigger = { type: "ON_PRESS" };
+  const action = { type: "NODE", navigation: "CHANGE_TO", destinationId: args.connections[1].destinationId, transition: null };
+  for (const [record, issue] of [
+    ...Object.keys(offFlags).map((key) => [{ trigger, action: { ...action, [key]: true } }, "non-default-fields"]),
+    [{ trigger, action: { ...action, futureFlag: false } }, "non-default-fields"],
+    [{ trigger, action: { ...action, resetVideoPosition: 0 } }, "non-default-fields"],
+    [{ trigger, action: { ...action, overlayRelativePosition: { x: 0, y: 0 } } }, "non-default-fields"],
+    [{ trigger, actions: [action], action: { ...action, resetInteractiveComponents: true } }, "invalid-reaction"],
+    [{ trigger, action, actions: [] }, "invalid-reaction"],
+    [{ trigger, actions: [action, ...foreign.actions] }, "multiple-actions"],
+    [{ trigger, action: foreign.actions[0] }, "not-change-to"],
+    [{ trigger, action: { ...action, transition: { type: "DISSOLVE" } } }, "non-instant"],
+  ]) {
+    source.reactions = [foreign, record];
+    await assert.rejects(execute("addVariantInteractions", args), /Conflicting|inconsistent/);
+    const read = await execute("queryPageNodes", { nodeIds: [source.id] });
+    assert.equal(read.nodes[0].interactions[0].issue, issue);
+    assert.equal(read.nodes[0].interactions[0].destinationId, null);
+    assert.doesNotMatch(JSON.stringify(read), /private|URL|ON_CLICK/);
+  }
+  assert.equal(writes.length, 0);
+});
+
+test("normalized write recovery checks the entire ordered list before restoring", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const { source, foreign, args, writes } = interactionFixture(figma);
+  const save = source.setReactionsAsync;
+  source.setReactionsAsync = async (records) => {
+    await save(records);
+    if (writes.length === 1) throw Error("Rejected after write");
+  };
+  await assert.rejects(execute("addVariantInteractions", args), /Rejected after write.*Previous value verified/);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(source.reactions, [foreign]);
+  source.setReactionsAsync = async (records) => {
+    await save(records);
+    source.reactions[0].actions.reverse();
+  };
+  await assert.rejects(execute("addVariantInteractions", args), /Outcome is unknown/);
+  assert.equal(writes.length, 3);
+  assert.deepEqual(source.reactions[0].actions, [...foreign.actions].reverse());
+});
+
 test("component instances can be created from a variant ID, or a set ID with variantProperties", async () => {
   const { execute, figma } = await loadPluginHelpers();
   const { variants, set } = variantSetFixture(figma);
@@ -2629,6 +2770,21 @@ test("an ordered batch reuses the frame, component and instance handlers", async
   assert.deepEqual(result.completed.map(step => step.createdNodeIds), [["12:1"], ["12:1-c"], ["instance:12:1-c"]]);
   assert.deepEqual(page.children.map(node => node.type), ["COMPONENT", "INSTANCE"]);
   assert.equal(activityForCommand("runBatch").mutating, true);
+});
+
+test("stale frame references after conversion retain the new IDs and explain how to chain", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const page = batchFixture(figma);
+  const result = plain(await execute("runBatch", { pageId: page.id, steps: [
+    frameStep("draft"), convertStep([createdBy("draft")]),
+    { id: "layout", action: "setLayout", input: { nodeId: createdBy("draft"), direction: "vertical" } },
+    placeStep("convert"),
+  ] }));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.completed[1].createdNodeIds, ["12:1-c"]);
+  assert.match(result.failed.error, /12:1 was not found.*createdNodeIds.*"from":"convert"/);
+  assert.equal(result.failed.mayHaveChangedCanvas, false);
+  assert.equal(result.unattempted[0].id, "place");
 });
 
 test("a different caller-specified order can lay out a frame, rename a sibling and place a chosen variant", async () => {

@@ -2,7 +2,7 @@ figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });
 
 let bridgeGeneration = 0;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.1.0";
+const pluginVersion = "1.1.1";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions"]);
 const mutatingCommands = new Set([
@@ -1041,10 +1041,12 @@ function compatibleAutoLayoutNode(node) {
   return node && ["FRAME", "COMPONENT", "INSTANCE", "COMPONENT_SET"].includes(node.type) ? node : null;
 }
 
+const conversionHint = 'After figma_create_components, use the returned createdNodeIds in input order. In a batch, reference the createComponents step, e.g. {"from":"convert","index":0}.';
+
 function pageNode(nodeId) {
   if (!nodeId) return figma.currentPage;
   const node = figma.currentPage.findOne((candidate) => candidate.id === nodeId);
-  if (!node) throw new Error("The target node was not found on the current page.");
+  if (!node) throw new Error(`Node ${nodeId} was not found on the current page. ${conversionHint}`);
   return node;
 }
 
@@ -1553,7 +1555,7 @@ async function createComponentInstance(input, checkContext) {
         component = source;
       }
     } else {
-      throw new Error(`Component ${input.componentId} was not found in the current file.`);
+      throw new Error(`Component ${input.componentId} was not found in the current file. ${conversionHint}`);
     }
   } else {
     component = await figma.importComponentByKeyAsync(input.componentKey);
@@ -1797,7 +1799,7 @@ function renameNodes(input) {
 
 function autoLayoutNode(nodeId) {
   if (nodeId) {
-    return compatibleAutoLayoutNode(figma.currentPage.findOne((node) => node.id === nodeId));
+    return compatibleAutoLayoutNode(pageNode(nodeId));
   }
   if (figma.currentPage.selection.length !== 1) {
     throw new Error("Select exactly one frame, component, component set, or instance—or provide its node ID.");
@@ -2352,7 +2354,7 @@ function requireDesignFields(input, fields) {
 function checkDesignNode(node, id, pageId) {
   if (figma.currentPage.id !== pageId || !node || node.removed || node.id !== id ||
       node.type === "PAGE" || node.type === "DOCUMENT" || !belongsToCurrentPage(node)) {
-    throw new Error(`Node ${id} is unavailable on the original page ${pageId}.`);
+    throw new Error(`Node ${id} is unavailable on the original page ${pageId}.` + (!node || node.removed ? " " + conversionHint : ""));
   }
 }
 
@@ -2367,24 +2369,24 @@ function sameDesignValue(a, b) {
 }
 
 // Each edit owns one native value. A setter may mutate and then reject.
-// Only restore when the current value still matches our exact write.
-async function applyDesignEdit(pageId, id, previous, next, read, write, report) {
-  const changed = !sameDesignValue(previous, next);
+// Compare the entire value by the same rules for no-op, verification and recovery.
+async function applyDesignEdit(pageId, id, previous, next, read, write, report, equal = sameDesignValue) {
+  const changed = !equal(previous, next);
   try {
     if (changed) {
       const pending = write(next);
       if (pending) await pending;
     }
     const actual = read();
-    if (!sameDesignValue(actual, next)) throw new Error("Figma readback did not match the requested change.");
+    if (!equal(actual, next)) throw new Error("Figma readback did not match the requested change.");
     return { pageId, mutatedNodeIds: changed ? [id] : [], ...report(actual) };
   } catch (error) {
     let restored = false;
     if (changed) {
       try {
-        if (sameDesignValue(read(), next)) await write(previous);
+        if (equal(read(), next)) await write(previous);
       } catch (_) { /* Check the result even if the restoring setter rejected. */ }
-      try { restored = sameDesignValue(read(), previous); } catch (_) {}
+      try { restored = equal(read(), previous); } catch (_) {}
     }
     const status = !changed ? "No write was attempted." : restored ? "Previous value verified." : "Outcome is unknown.";
     const failure = new Error(`${errorMessage(error).slice(0, 500)} ${status} Inspect node ${id} on page ${pageId} before retrying.`);
@@ -2430,7 +2432,7 @@ async function setVariableMode(input) {
   const previous = modeState(node, collectionId);
   for (const id of [modeId, previous.explicitModeId]) {
     if (id !== null && !collection.modes.some((mode) => mode.modeId === id)) {
-      throw new Error(`Mode ${id} does not belong to collection ${collectionId}.`);
+      throw new Error(`Mode ${id} does not belong to collection ${collectionId}. Check its ${collection.modes.length} available mode(s) in figma_list_design_system_assets.`);
     }
   }
   const read = () => {
@@ -2440,7 +2442,14 @@ async function setVariableMode(input) {
   const write = (value) => value === null ? node.clearExplicitVariableModeForCollection(collection)
     : node.setExplicitVariableModeForCollection(collection, value);
   return applyDesignEdit(pageId, nodeId, previous.explicitModeId, modeId, read, write,
-    () => ({ nodeId, collectionId, previous, ...modeState(node, collectionId) }));
+    () => ({ nodeId, collectionId, collectionModeCount: collection.modes.length, previous, ...modeState(node, collectionId) }));
+}
+
+function exposureOwner(instance) {
+  for (let owner = instance.parent; owner && owner.type !== "PAGE"; owner = owner.parent) {
+    if (["COMPONENT", "COMPONENT_SET", "INSTANCE"].includes(owner.type)) return owner;
+  }
+  return null;
 }
 
 function exposureState(instance, isExposedInstance = instance.isExposedInstance) {
@@ -2473,8 +2482,7 @@ async function setInstanceExposure(input) {
   const read = () => {
     checkDesignNode(instance, instanceId, pageId);
     if (instance.type !== "INSTANCE") throw new Error(`${instanceId} must be an INSTANCE.`);
-    let owner = instance.parent;
-    while (owner && !["COMPONENT", "COMPONENT_SET", "INSTANCE", "PAGE"].includes(owner.type)) owner = owner.parent;
+    const owner = exposureOwner(instance);
     if (owner?.type === "INSTANCE") throw new Error("Cannot expose through another instance. Edit its main component first.");
     if (owner?.id !== componentId) throw new Error(`${componentId} is not the nearest containing component of ${instanceId}.`);
     checkLocalComponent(owner);
@@ -2485,7 +2493,7 @@ async function setInstanceExposure(input) {
   const previous = read();
   if (!Array.isArray(instance.exposedInstances)) throw new Error("Instance exposure readback is unavailable.");
   return applyDesignEdit(pageId, instanceId, previous, exposed, read, (value) => { instance.isExposedInstance = value; },
-    (actual) => ({ componentId, instanceId, previous, ...exposureState(instance, actual) }));
+    (actual) => ({ componentId, instanceId, previous, exposedInstancesOf: instanceId, ...exposureState(instance, actual) }));
 }
 
 const variantTriggers = ["ON_HOVER", "ON_PRESS"];
@@ -2494,13 +2502,35 @@ function variantReaction(trigger, destinationId) {
   return { trigger: { type: trigger }, actions: [{ type: "NODE", navigation: "CHANGE_TO", destinationId, transition: null }] };
 }
 
-// Figma can mirror the first action in the deprecated singular field.
-// Preserve every action, but send only the current actions representation.
-function reactionRecord(reaction, requireActions) {
+// Desktop may materialise optional booleans. Compare only the known off
+// values on a single instant variant change. Never strip fields from a write.
+const variantFlags = ["preserveScrollPosition", "resetScrollPosition", "resetVideoPosition", "resetInteractiveComponents"];
+
+function comparableReaction(record) {
+  const action = record.actions[0];
+  if (!variantTriggers.includes(record.trigger.type) || record.actions.length !== 1 ||
+      action.type !== "NODE" || action.navigation !== "CHANGE_TO" || action.transition !== null) return record;
+  const copy = { ...action };
+  for (const flag of variantFlags) if (copy[flag] === false) delete copy[flag];
+  return { ...record, actions: [copy] };
+}
+
+function sameReaction(a, b) {
+  return sameDesignValue(comparableReaction(a), comparableReaction(b));
+}
+
+function sameReactions(a, b) {
+  return a.length === b.length && a.every((record, index) => sameReaction(record, b[index]));
+}
+
+// Accept a legacy single action or the current ordered list. A redundant
+// mirror must agree with the first action. Never repair an invalid list.
+function reactionRecord(reaction) {
+  if (!reaction?.trigger?.type) throw new Error("Cannot safely preserve an incomplete reaction.");
   const { action, ...record } = reaction;
-  if (!requireActions && record.actions === undefined && action) record.actions = [action];
-  if (!record.trigger?.type || !Array.isArray(record.actions) || !record.actions.length || record.actions.some((a) => !a?.type) ||
-      (action !== undefined && !sameDesignValue(action, record.actions[0]))) {
+  if (record.actions === undefined && action) record.actions = [action];
+  if (!Array.isArray(record.actions) || !record.actions.length || record.actions.some((a) => !a?.type) ||
+      (action !== undefined && (!action?.type || !sameReaction(record, { ...record, actions: [action, ...record.actions.slice(1)] })))) {
     throw new Error("Cannot safely preserve an incomplete or inconsistent reaction.");
   }
   return record;
@@ -2537,15 +2567,15 @@ async function addVariantInteractions(input) {
     }
     const reactions = source.reactions;
     if (!Array.isArray(reactions) || typeof source.setReactionsAsync !== "function") throw new Error("Variant reaction API is unavailable.");
-    return cloneValue(reactions).map((reaction) => reactionRecord(reaction, triggers.has(reaction.trigger?.type)));
+    return cloneValue(reactions).map(reactionRecord);
   };
   const previous = read();
   const next = [...previous];
   const plan = connections.map(({ trigger, destinationId }) => {
     const requested = variantReaction(trigger, destinationId);
     const matches = previous.filter((r) => r.trigger.type === trigger);
-    if (matches.length > 1 || (matches.length && !sameDesignValue(matches[0], requested))) {
-      throw new Error(`Conflicting ${trigger} reaction on ${sourceId}. No interactions were added.`);
+    if (matches.length > 1 || (matches.length && !sameReaction(matches[0], requested))) {
+      throw new Error(`Conflicting ${trigger} reaction on ${sourceId}. No interactions were added. Inspect figma_query_page_nodes with nodeIds ["${sourceId}"].`);
     }
     if (!matches.length) next.push(requested);
     return { trigger, destinationId, added: !matches.length };
@@ -2553,28 +2583,48 @@ async function addVariantInteractions(input) {
   // setReactionsAsync replaces the entire list. Snapshot it after all lookups,
   // preflight both triggers, then write once without yielding in between.
   return applyDesignEdit(pageId, sourceId, previous, next, read, (value) => source.setReactionsAsync(cloneValue(value)),
-    (actual) => ({ sourceId, componentSetId, reactionCount: actual.length, connections: plan }));
+    (actual) => ({ sourceId, componentSetId, reactionCount: actual.length, connections: plan }), sameReactions);
+}
+
+function interactionSummary(reaction) {
+  const { trigger: { type: trigger }, action, actions } = reaction;
+  const summary = {
+    trigger, destinationId: null,
+    actionForm: actions === undefined ? (action === undefined ? "none" : "action") : (action === undefined ? "actions" : "both"),
+    actionCount: Array.isArray(actions) ? actions.length : action ? 1 : 0,
+  };
+  // Do not expose URLs, variable values, conditionals or arbitrary action fields.
+  let record;
+  try { record = reactionRecord(reaction); }
+  catch (_) { return { ...summary, issue: "invalid-reaction" }; }
+  const first = record.actions[0];
+  if (record.actions.length !== 1) summary.issue = "multiple-actions";
+  else if (first.type !== "NODE" || first.navigation !== "CHANGE_TO") summary.issue = "not-change-to";
+  else if (!designId(first.destinationId)) summary.issue = "invalid-destination";
+  else if (first.transition !== null) summary.issue = "non-instant";
+  else {
+    const flags = variantFlags.filter((key) => typeof first[key] === "boolean");
+    if (flags.length) summary.flags = Object.fromEntries(flags.map((key) => [key, first[key]]));
+    if (sameReaction(record, variantReaction(trigger, first.destinationId))) summary.destinationId = first.destinationId;
+    else summary.issue = "non-default-fields";
+  }
+  return summary;
 }
 
 function variantState(component) {
   const reactions = component.reactions;
   if (!Array.isArray(reactions)) throw new Error("Variant reaction readback is unavailable.");
   const interactions = [];
+  const counts = new Map();
   let interactionCount = 0;
   for (const reaction of reactions) {
-    const trigger = reaction.trigger?.type;
+    const trigger = reaction?.trigger?.type;
     if (!variantTriggers.includes(trigger)) continue;
     interactionCount++;
-    if (interactions.length >= 10) continue;
-    // Never return arbitrary URL, variable, conditional or other action data.
-    let destinationId = null;
-    try {
-      const record = reactionRecord(reaction, true);
-      const id = record.actions[0]?.destinationId;
-      if (designId(id) && sameDesignValue(record, variantReaction(trigger, id))) destinationId = id;
-    } catch (_) { /* A null destination flags an unsupported interaction. */ }
-    interactions.push({ trigger, destinationId });
+    counts.set(trigger, (counts.get(trigger) ?? 0) + 1);
+    if (interactions.length < 10) interactions.push(interactionSummary(reaction));
   }
+  for (const item of interactions) if (counts.get(item.trigger) > 1) item.duplicate = true;
   return { componentSetId: component.parent.id, reactionCount: reactions.length, interactionCount, interactions };
 }
 
@@ -2588,15 +2638,27 @@ async function inspectDesignNodes(input) {
   const pageId = page.id;
   if (collectionId !== undefined) await modeCollection(collectionId);
   const targets = await Promise.all(nodeIds.map((id) => figma.getNodeByIdAsync(id)));
+  const mains = await Promise.all(targets.map((node, i) => {
+    checkDesignNode(node, nodeIds[i], pageId);
+    if (node.type === "INSTANCE") return node.getMainComponentAsync?.();
+  }));
   const nodes = targets.map((node, i) => {
     checkDesignNode(node, nodeIds[i], pageId);
     const summary = { id: node.id, name: node.name.slice(0, 120), type: node.type };
     if (collectionId !== undefined) Object.assign(summary, { collectionId }, modeState(node, collectionId));
     if (node.type === "INSTANCE") {
+      const owner = exposureOwner(node);
       const keys = Object.keys(node.componentProperties ?? {});
       Object.assign(summary, exposureState(node), {
+        mainComponentId: mains[i]?.id ?? null,
+        exposureOwner: owner ? { id: owner.id, type: owner.type } : null,
         propertyCount: keys.length, propertyKeys: keys.slice(0, 20).filter((key) => key.length <= 300),
       });
+    }
+    if (node.type === "COMPONENT_SET") {
+      const variants = variantComponents(node);
+      summary.variantCount = variants.length;
+      summary.variants = variants.slice(0, 10).map((variant) => ({ id: variant.id, name: variant.name.slice(0, 120) }));
     }
     if (node.type === "COMPONENT" && node.parent?.type === "COMPONENT_SET") Object.assign(summary, variantState(node));
     return summary;
@@ -3167,7 +3229,7 @@ async function getComponentKeys(input) {
     if (seen.has(id)) continue;
     seen.add(id);
     const node = await figma.getNodeByIdAsync(id);
-    if (!node) fail(`${id} was not found.`);
+    if (!node) fail(`${id} was not found. ${conversionHint}`);
     if (node.type !== "COMPONENT" && node.type !== "COMPONENT_SET") fail(`${node.name} (${id}) is ${node.type}, not a component or component set.`);
     entries.push(componentKeyEntry(node));
   }
@@ -3297,7 +3359,7 @@ async function setDescription(input) {
     seen.add(item.id);
     if (typeof item.description !== "string") fail(`${item.id} needs a description string.`);
     const found = await describeTarget(item.id);
-    if (!found) fail(`${item.id} was not found.`);
+    if (!found) fail(`${item.id} was not found.` + (/^(VariableID|S):/.test(item.id) ? "" : " " + conversionHint));
     if (found.kind === "node" && found.target.type !== "COMPONENT" && found.target.type !== "COMPONENT_SET") fail(`${found.target.name} (${item.id}) is ${found.target.type}; only components and component sets carry descriptions.`);
     plan.push({ ...found, id: item.id, description: item.description, descriptionMarkdown: item.descriptionMarkdown });
   }

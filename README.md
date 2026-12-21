@@ -6,7 +6,7 @@ Use MCP tools to inspect and edit the Figma Design file open in Figma Desktop. A
 
 The bridge can read artboards and copy, inspect layout and design-system assets, audit text fit, export PNGs, and make controlled edits to native Figma nodes. It connects to one open Figma file at a time and never runs JavaScript supplied by an agent. See the [tool and workflow reference](docs/reference.md) for the full list.
 
-With `design-system-v2` on the bridge owner and plugin, you can [set or clear an explicit variable mode, expose nested instance properties and connect interactive variants](docs/reference.md#modes-nested-instances-and-interactive-variants). Use `figma_query_page_nodes` with exact `nodeIds` to inspect the result.
+With `design-system-v2` on the bridge owner and plugin, you can [set or clear an explicit variable mode, expose nested instance properties and connect interactive variants](docs/reference.md#modes-nested-instances-and-interactive-variants). Use the read-only [`figma_query_page_nodes` with exact `nodeIds`](docs/reference.md#readback-and-recovery) for variant reactions and exposure paths. The [Desktop retest](docs/reference.md#desktop-retest-on-a-scratch-page) covers visible two-mode switching, two levels of nested instances and Present.
 
 ## Quick start
 
@@ -49,7 +49,7 @@ When an inherited CROP image is copied into a differently proportioned area, it 
 
 ## Update or test
 
-After updating, restart the `figma_local` MCP process in your client and reload the Figma development plugin. Check `figma_bridge_status`: both bridge and plugin should report the same version. The local status page is at [localhost:3846](http://localhost:3846/). An old running process may still report its previous version until restarted.
+After updating, check `figma_bridge_status` for the owner PID, MCP role, versions and capability warnings. Restart the client hosting the listener and reopen the development plugin. A Claude restart can leave another client's listener on [localhost:3846](http://localhost:3846/). See [Identify the bridge owner on macOS](docs/reference.md#identify-the-bridge-owner-on-macos).
 
 To build and run local checks from source:
 
