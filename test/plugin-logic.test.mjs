@@ -1502,7 +1502,7 @@ function componentFixture(figma) {
 }
 
 test("createComponents converts frames in place, applies names, and validates the whole batch first", async () => {
-  const { execute, figma } = await loadPluginHelpers();
+  const { execute, figma, commitCommandUndo } = await loadPluginHelpers();
   const { page, nodes } = componentFixture(figma);
   nodes.add({ id: "7:1", name: "Button/primary", type: "FRAME", x: 10, y: 20, children: [] });
   nodes.add({ id: "7:2", name: "Button/secondary", type: "FRAME", x: 200, y: 20, children: [] });
@@ -1511,7 +1511,11 @@ test("createComponents converts frames in place, applies names, and validates th
   const outer = nodes.add({ id: "7:4", name: "Outer", type: "FRAME", children: [inner] });
   inner.parent = outer;
   const converted = plain(await execute("createComponents", { nodeIds: ["7:1", "7:2"], names: ["Type=Primary", " Type=Secondary "] }));
+  figma.commitUndo = () => { throw Error("Undo refused"); };
+  commitCommandUndo("createComponents", converted);
+  assert.match(converted.undoWarning, /Undo refused.*0:1/);
   assert.deepEqual(converted.createdNodeIds, ["7:1-c", "7:2-c"]);
+  assert.deepEqual(converted.components.map((node) => node.sourceNodeId), ["7:1", "7:2"]);
   assert.deepEqual(converted.components.map((node) => node.id), converted.createdNodeIds);
   figma.getNodeByIdAsync = async (id) => page.findOne((node) => node.id === id);
   const stale = /7:1 .*createdNodeIds.*createComponents.*"from"/;
@@ -2192,6 +2196,46 @@ function variantSetFixture(figma) {
   return { page, set, variants, instances };
 }
 
+test("exact instance reads separate a definition flag from the placed consumer's native exposure list", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const labelMain = variantComponent("9:1", "Label");
+  const rowMain = variantComponent("9:2", "Row");
+  const page = configurePage(figma, [labelMain, rowMain]);
+  figma.getNodeByIdAsync = async (id) => page.findOne((node) => node.id === id);
+  const definition = {
+    type: "INSTANCE", id: "9:3", name: "Label", parent: rowMain, isExposedInstance: false,
+    exposedInstances: [], getMainComponentAsync: async () => labelMain,
+  };
+  rowMain.children.push(definition);
+  const write = await execute("setInstanceExposure", { componentId: rowMain.id, instanceId: definition.id, exposed: true });
+  assert.equal(write.isExposedInstance, true);
+  assert.equal(write.exposedInstancesOf, definition.id);
+  assert.deepEqual(plain(write.exposedInstances), []);
+
+  // Supply an independent consumer snapshot. No propagation is inferred.
+  const row = { type: "INSTANCE", id: "9:4", name: "Row", isExposedInstance: false, getMainComponentAsync: async () => rowMain };
+  page.appendChild(row);
+  const child = { ...definition, id: "I9:4;9:3", parent: row, componentProperties: { "Title#9:1": { value: "private" } } };
+  row.children = [child];
+  row.exposedInstances = [child];
+  const read = () => execute("queryPageNodes", { nodeIds: [rowMain.id, definition.id, row.id, child.id] });
+  const { nodes } = plain(await read());
+  assert.equal(nodes[0].exposedInstances, undefined);
+  assert.deepEqual(nodes[1].exposureOwner, { type: "COMPONENT", id: rowMain.id });
+  assert.equal(nodes[2].mainComponentId, rowMain.id);
+  assert.equal(nodes[2].exposureOwner, null);
+  assert.deepEqual(nodes[2].exposedInstances, [{ id: child.id, name: "Label" }]);
+  assert.deepEqual(nodes[2].propertyKeys, []);
+  assert.deepEqual(nodes[3].exposureOwner, { type: "INSTANCE", id: row.id });
+  assert.deepEqual(nodes[3].propertyKeys, ["Title#9:1"]);
+  assert.doesNotMatch(JSON.stringify(nodes), /private/);
+  row.getMainComponentAsync = async () => {
+    figma.currentPage = { id: "other" };
+    return rowMain;
+  };
+  await assert.rejects(read(), /original page/);
+});
+
 const offFlags = { preserveScrollPosition: false, resetVideoPosition: false, resetScrollPosition: false, resetInteractiveComponents: false };
 
 function interactionFixture(figma) {
@@ -2261,7 +2305,7 @@ test("variant diagnostics refuse non-default flags, inconsistent mirrors and for
     [{ trigger, action: { ...action, transition: { type: "DISSOLVE" } } }, "non-instant"],
   ]) {
     source.reactions = [foreign, record];
-    await assert.rejects(execute("addVariantInteractions", args), /Conflicting|inconsistent/);
+    await assert.rejects(execute("addVariantInteractions", args), /Conflicting|inconsistent|incomplete/);
     const read = await execute("queryPageNodes", { nodeIds: [source.id] });
     assert.equal(read.nodes[0].interactions[0].issue, issue);
     assert.equal(read.nodes[0].interactions[0].destinationId, null);
@@ -2288,6 +2332,23 @@ test("normalized write recovery checks the entire ordered list before restoring"
   await assert.rejects(execute("addVariantInteractions", args), /Outcome is unknown/);
   assert.equal(writes.length, 3);
   assert.deepEqual(source.reactions[0].actions, [...foreign.actions].reverse());
+});
+
+test("unknown partial write leaves a readable hover and a retry adds only the missing press", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const { source, foreign, args, writes } = interactionFixture(figma);
+  const save = source.setReactionsAsync;
+  source.setReactionsAsync = (records) => save(records.slice(0, 2));
+  await assert.rejects(execute("addVariantInteractions", args), /Outcome is unknown/);
+  const [node] = (await execute("queryPageNodes", { nodeIds: [source.id] })).nodes;
+  assert.equal(node.interactionCount, 1);
+  assert.equal(node.interactions[0].destinationId, args.connections[0].destinationId);
+  assert.equal(writes.length, 1);
+  source.setReactionsAsync = save;
+  const retry = await execute("addVariantInteractions", args);
+  assert.deepEqual(plain(retry.connections.map((item) => item.added)), [false, true]);
+  assert.equal(writes[1].length, 3);
+  assert.deepEqual(writes[1][0], foreign);
 });
 
 test("component instances can be created from a variant ID, or a set ID with variantProperties", async () => {

@@ -2,7 +2,7 @@ figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });
 
 let bridgeGeneration = 0;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.1.1";
+const pluginVersion = "1.1.2";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions"]);
 const mutatingCommands = new Set([
@@ -242,10 +242,10 @@ function commitCommandUndo(name, result) {
   try {
     figma.commitUndo();
   } catch (error) {
-    if (name !== "runBatch" && !designEdits.has(name)) throw error;
+    if (name !== "runBatch" && name !== "createComponents" && !designEdits.has(name)) throw error;
     // The native actions have already run. Preserve their IDs and original status.
     const message = errorMessage(error);
-    result.undoWarning = `Figma could not confirm the undo boundary: ${designEdits.has(name) ? message.slice(0, 500) : message}. Inspect page ${result.pageId} before repeating any edits.`;
+    result.undoWarning = `Figma could not confirm the undo boundary: ${name === "runBatch" ? message : message.slice(0, 500)}. Inspect page ${result.pageId} before repeating any edits.`;
   }
 }
 
@@ -1136,7 +1136,7 @@ function compatibleAutoLayoutNode(node) {
   return node && ["FRAME", "COMPONENT", "INSTANCE", "COMPONENT_SET"].includes(node.type) ? node : null;
 }
 
-const conversionHint = 'After figma_create_components, use the returned createdNodeIds in input order. In a batch, reference the createComponents step, e.g. {"from":"convert","index":0}.';
+const conversionHint = 'Conversion can replace IDs. After figma_create_components use createdNodeIds in input order. In a batch, reference the createComponents step, e.g. {"from":"convert","index":0}.';
 
 function pageNode(nodeId) {
   if (!nodeId) return figma.currentPage;
@@ -2453,8 +2453,8 @@ function checkDesignNode(node, id, pageId) {
   }
 }
 
-// Reactions are ordered lists of plain API records. Key order within a record
-// is immaterial, but an extra action, transition or flag changes the edit.
+// Compare every field and preserve array order. Reaction-specific defaults
+// are handled separately, never in this general comparison.
 function sameDesignValue(a, b) {
   if (a === b) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
@@ -2527,7 +2527,7 @@ async function setVariableMode(input) {
   const previous = modeState(node, collectionId);
   for (const id of [modeId, previous.explicitModeId]) {
     if (id !== null && !collection.modes.some((mode) => mode.modeId === id)) {
-      throw new Error(`Mode ${id} does not belong to collection ${collectionId}. Check its ${collection.modes.length} available mode(s) in figma_list_design_system_assets.`);
+      throw new Error(`Mode ${id} does not belong to collection ${collectionId}. Check available mode IDs in figma_list_design_system_assets.`);
     }
   }
   const read = () => {
@@ -2579,7 +2579,10 @@ async function setInstanceExposure(input) {
     if (instance.type !== "INSTANCE") throw new Error(`${instanceId} must be an INSTANCE.`);
     const owner = exposureOwner(instance);
     if (owner?.type === "INSTANCE") throw new Error("Cannot expose through another instance. Edit its main component first.");
-    if (owner?.id !== componentId) throw new Error(`${componentId} is not the nearest containing component of ${instanceId}.`);
+    if (owner?.id !== componentId) {
+      const hint = owner?.type === "COMPONENT" ? ` Inspect component ${owner.id}. Conversion can replace frame IDs.` : "";
+      throw new Error(`${componentId} is not the nearest containing component of ${instanceId}.${hint}`);
+    }
     checkLocalComponent(owner);
     const value = instance.isExposedInstance;
     if (typeof value !== "boolean") throw new Error("This instance does not support exposure.");
@@ -2624,9 +2627,12 @@ function reactionRecord(reaction) {
   if (!reaction?.trigger?.type) throw new Error("Cannot safely preserve an incomplete reaction.");
   const { action, ...record } = reaction;
   if (record.actions === undefined && action) record.actions = [action];
-  if (!Array.isArray(record.actions) || !record.actions.length || record.actions.some((a) => !a?.type) ||
-      (action !== undefined && (!action?.type || !sameReaction(record, { ...record, actions: [action, ...record.actions.slice(1)] })))) {
-    throw new Error("Cannot safely preserve an incomplete or inconsistent reaction.");
+  if (!Array.isArray(record.actions) || !record.actions.length || record.actions.some((a) => !a?.type)) {
+    throw new Error("Cannot safely preserve an incomplete reaction.");
+  }
+  if (action !== undefined && !sameDesignValue(action, record.actions[0]) &&
+      (!action?.type || record.actions.length !== 1 || !sameReaction(record, { ...record, actions: [action] }))) {
+    throw new Error("Cannot safely preserve an inconsistent reaction mirror.");
   }
   return record;
 }
@@ -2717,7 +2723,7 @@ function variantState(component) {
     if (!variantTriggers.includes(trigger)) continue;
     interactionCount++;
     counts.set(trigger, (counts.get(trigger) ?? 0) + 1);
-    if (interactions.length < 10) interactions.push(interactionSummary(reaction));
+    if (interactions.length < 10) interactions.push(interactionSummary(cloneValue(reaction)));
   }
   for (const item of interactions) if (counts.get(item.trigger) > 1) item.duplicate = true;
   return { componentSetId: component.parent.id, reactionCount: reactions.length, interactionCount, interactions };
@@ -2829,7 +2835,11 @@ async function createComponents(input, imported) {
       return { createdNodeIds: components.map((node) => node.id), verifiedCount: components.length };
     }
     focus(components[0]);
-    return { createdNodeIds: components.map((component) => component.id), components: components.map((component) => serializeNode(component)) };
+    return {
+      pageId: figma.currentPage.id,
+      createdNodeIds: components.map((component) => component.id),
+      components: components.map((component, i) => ({ ...serializeNode(component), sourceNodeId: input.nodeIds[i] })),
+    };
   } catch (error) {
     const createdNodeIds = components.map((component) => component.id);
     const uncertain = convertingId ? ` Inspect source ${convertingId} before retrying.` : "";

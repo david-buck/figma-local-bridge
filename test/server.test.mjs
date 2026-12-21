@@ -632,7 +632,10 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   await rejectsInput("figma_apply_styles", { nodeId: "1:1" }, /at least one style ID/);
 
   const componentArgs = { nodeIds: ["1:1", "1:2"], names: ["flags/NZ", "flags/AU"], descriptions: ["New Zealand flag. NZ, Aotearoa", "Australia flag. AU"], descriptionMarkdowns: ["**NZ**", "**AU**"] };
-  await forwards("figma_create_components", "createComponents", componentArgs, componentArgs, { createdNodeIds: ["1:1", "1:2"] });
+  await forwards("figma_create_components", "createComponents", componentArgs, componentArgs, {
+    createdNodeIds: ["1:11", "1:12"],
+    components: [{ sourceNodeId: "1:1", id: "1:11" }, { sourceNodeId: "1:2", id: "1:12" }],
+  });
   await rejectsInput("figma_create_components", { nodeIds: ["1:1", "1:2"], names: ["flags/NZ"] }, /names must have one entry per node ID/);
   await rejectsInput("figma_create_components", { nodeIds: ["1:1"], descriptions: ["a", "b"] }, /descriptions must have one entry per node ID/);
   await rejectsInput("figma_create_components", { nodeIds: [] });

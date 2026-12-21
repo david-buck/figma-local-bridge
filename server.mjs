@@ -19,7 +19,7 @@ const replacedSessionRetentionMs = 5 * 60_000;
 const proxyHealthIntervalMs = 2_000;
 const operationRetentionMs = 60 * 60_000;
 const operationHardTimeoutMs = 30 * 60_000;
-const bridgeVersion = "1.1.1";
+const bridgeVersion = "1.1.2";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
 const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"];
@@ -793,11 +793,11 @@ async function bridgeStatusForMcp() {
   const ownerMissing = missing(bridge);
   if (role === "proxy" && (bridge.version !== bridgeVersion || ownerMissing.length)) {
     const reason = ownerMissing.length ? `Owner lacks ${ownerMissing.join(", ")}.` : "Owner and proxy versions differ.";
-    warnings.push(`${reason} ${ownerRestartHint(bridge)}`);
+    warnings.push(`${reason} ${ownerRestartHint(bridge, ownerMissing.length > 0)}`);
   }
   if (plugin) {
     const pluginMissing = missing(plugin);
-    if (plugin.pluginVersion !== bridgeVersion || pluginMissing.length) {
+    if (pluginMissing.length || (plugin.pluginVersion !== bridgeVersion && plugin.pluginVersion !== bridge.version)) {
       const reason = pluginMissing.length ? `Plugin lacks ${pluginMissing.join(", ")}.` : "Plugin and MCP versions differ.";
       warnings.push(`${reason} Reopen Local MCP Bridge in Figma from the matching manifest and check figma_bridge_status again.`);
     }
@@ -880,10 +880,13 @@ async function proxyOwnerStatus() {
   }
 }
 
-function ownerRestartHint(owner) {
+function ownerRestartHint(owner, missingCapability = true) {
+  const restart = missingCapability
+    ? "Restart the owning client's figma_local process using the updated build"
+    : "Check the owner and proxy bundle paths and restart the client running the stale build";
   return `Bridge owner PID ${owner.processId ?? "unknown"} on ${host}:${port} reports version ${owner.version ?? "unknown"}. ` +
     `This MCP process is a proxy (PID ${process.pid}, version ${bridgeVersion}). Restarting only the proxy leaves the owner running. ` +
-    `${listenerCheck()} Restart the owning client's figma_local process using the updated build, then recheck figma_bridge_status.`;
+    `${listenerCheck()} ${restart}, then recheck figma_bridge_status.`;
 }
 
 async function requireDesignOwner(name, input) {
@@ -2750,7 +2753,7 @@ const inspectedNodes = z.strictObject({
 
 function requireDesignNodes(input, reply) {
   const result = inspectedNodes.safeParse(reply).data;
-  const invalid = () => { throw new Error("Incomplete or inconsistent design-system inspection. Confirm the page and node IDs."); };
+  const invalid = () => { throw new Error("Incomplete or inconsistent design-system inspection. Confirm the page and node IDs, then check figma_bridge_status for a stale owner or plugin."); };
   if (!result || result.count !== input.nodeIds.length || result.nodes.length !== result.count) invalid();
   for (const [i, node] of result.nodes.entries()) {
     if (node.id !== input.nodeIds[i] || node.collectionId !== input.collectionId) invalid();
@@ -2785,7 +2788,7 @@ function designEdit(name) {
       const reply = await sendCommand(name, input);
       const result = designResultSchemas[name].safeParse(reply).data;
       const target = designEditTarget(name, input);
-      const invalid = () => { throw new Error(`Inconsistent Figma readback. Outcome is unknown. Inspect node ${target} before retrying.`); };
+      const invalid = () => { throw new Error(`Inconsistent Figma readback. Outcome is unknown. Inspect node ${target} with figma_query_page_nodes and nodeIds before retrying.`); };
       if (!result || designEditTarget(name, result) !== target) invalid();
       let changed;
       if (name === "setVariableMode") {
@@ -2943,7 +2946,7 @@ const createComponentsSchema = z.object({
 
 server.registerTool("figma_create_components", {
   title: "Convert Figma frames into components",
-  description: "Convert up to 100 current-page frames or groups in place, including imported SVGs. Checks all targets first, including ancestry under instances, components, sets or another target. Conversion can replace node IDs. Use returned createdNodeIds in input order, or reference the createComponents step with from in a batch. Inspect reported IDs after a partial failure.",
+  description: "Convert up to 100 current-page frames or groups in place, including imported SVGs. Checks all targets and ancestry first. Conversion can replace IDs. Each component pairs sourceNodeId with its resulting id. Use createdNodeIds in input order, or reference the createComponents step with from in a batch. Inspect reported IDs after a partial failure.",
   inputSchema: createComponentsSchema,
 }, async (input) => {
   for (const field of ["names", "descriptions", "descriptionMarkdowns"]) {
