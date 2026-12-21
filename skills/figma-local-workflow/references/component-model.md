@@ -1,0 +1,38 @@
+# Choosing a Figma component model
+
+Use this when defining a new reusable component, adding variants or exposed controls, or composing a layout from existing instances. Use the smallest **verified** model that meets the brief, not the smallest hypothetical node count. A read-only planning request stops at the model and proposed test.
+
+## Select the right kind of control
+
+| Need | Prefer | Check |
+| --- | --- | --- |
+| A label, badge value, or other editable copy | TEXT property bound to the text layer | Exact key, sensible default, and short/long labels on an instance |
+| An optional icon, badge, or other layer | BOOLEAN property on layer visibility | Both values, auto-layout gap when hidden, and any relationships between toggles |
+| Choosing a reusable icon, badge or other compatible part | INSTANCE_SWAP on a nested instance, with preferred values | Compatible bounds, allowed alternatives, and exact returned property keys |
+| A supported size, hierarchy, state, or prototype destination | A variant, only when it changes structure, behaviour, or a meaningful instance control | Actual allowed tuples, useful defaults, and state transitions; don't generate the full Cartesian product by default |
+| A theme or density shared across multiple descendants | Bound semantic variables; use modes only if the mode selector and inheritance fit the intended editor workflow | A visible difference on a collection with two real modes, including child inheritance after clearing an override |
+| A distinct reusable piece with its own behaviour or overrides | A linked nested component | Expose only the controls authors need. Confirm access and overrides on a placed consuming instance |
+
+A Boolean can show or hide layers. It is not a generic setting for padding, fill, or state and is not a prototype destination. Two visibility Booleans allow both to be true; if leading and trailing content is mutually exclusive, don't present those as safe independent choices without an enforcement mechanism. Prefer an appropriate single choice, or explicitly document the valid combinations. A flattened nested control, an arbitrary variable-mode picker, and focus or disabled semantics are not guaranteed by Figma just because a visual mock looks right.
+
+Use Figma's [component property guidance](https://help.figma.com/hc/en-us/articles/5579474826519-Explore-component-properties) and [variant guidance](https://help.figma.com/hc/en-us/articles/360056440594-Create-and-use-variants) for the underlying behaviour. The bridge does not necessarily implement every feature Figma documents.
+
+## Define, nest, place, verify
+
+1. **Find the right main first.** Use `figma_list_design_system_assets`. Prefer an appropriate linked component or set over making a duplicate. Use the observed set/variant ID or library key with `figma_create_component_instance`; pass `variantProperties` explicitly for choices that matter. Verify the resolved main and variant; don't assume omitting a property gives the desired variant.
+2. **Describe the public surface before creating a new main.** List the axes, defaults, exclusions and optional overrides. Keep all authored variants in a set on the same axis names, with unique supported tuples. Keep matching layer names and hierarchy stable where overrides are expected to survive a variant switch. Use native auto layout for the layout itself.
+3. **Bind properties where they are owned.** Add TEXT/BOOLEAN/INSTANCE_SWAP definitions to the main or set with `figma_component_properties`. Link each property to its intended layer in the relevant variants. Use separate visibility and swap controls only when both are meaningful. For overrides, read back the actual property keys (including any suffixes) rather than inventing them.
+4. **Expose at each component boundary.** Edit the primary instance inside the nearest containing main or variant; don't reach through a placed instance to edit a deeper definition. For two layers of nesting, expose the leaf in the inner definition, then the inner instance in the outer definition. Check the **placed outer instance** and follow the exposed child IDs to test reachability. A definition's flag is not proof of propagation or a flat list of properties. See the [Figma InstanceNode contract](https://developers.figma.com/docs/plugins/api/InstanceNode/).
+5. **Use IDs from the operation that created the object.** Frame/group conversion can replace the original node. Use the new component ID in the response or a compatible batch `from` reference; don't keep sending the old frame ID. On an unknown outcome, read what actually exists before any retry. Never detach or reconvert just to recover an ID.
+6. **Test the non-obvious cases in a scratch file.** Check the default and edge tuples, reject or avoid invalid tuples, toggle the optional part, swap it, change the label, switch out and back, and read back the same instance's main, exact overrides and bounds. For modes, bind visibly distinct values in a two-mode collection, then verify parent inheritance, explicit child override and clear. For hover/press, inspect the actual source variant's reaction list with the bridge's readback and use Present to check the destination and reversion. Report build success, readback and observed behaviour as separate evidence.
+
+Example: an action control may need size and interaction-state variants, but does not need a variant for each label or each optional icon. A theme can be shared by tokens without becoming a new variant axis. Don't fold an actual interaction state into a colour mode or Boolean just to reduce a count; first prove the supported editing and prototype flow.
+
+## Set Light/Dark above the components
+
+1. Start with one semantic `Theme` collection and two modes: `Light` (default) and `Dark`. Bind components to roles such as `surface/default`, `surface/raised`, `text/primary`, `border/default`, and `action/primary/background`; let the mode choose the primitive alias. Include focus and disabled roles where needed, but keep the real control state independent of the theme. Verify that both modes have values for every published semantic role you use.
+2. Apply the mode once on the Page for a page-wide default, on a Section for a themed group, or on an app-shell or screen Frame when comparing screens. Use Figma’s page-level control if the installed bridge only accepts scene nodes. Leave descendants in Auto so they inherit. Use explicit child modes only for intentional islands, such as a dark promotional panel inside an otherwise light page. Don't stamp mode overrides onto the main components or every instance.
+3. Treat theme and density as separate concerns. If they really vary independently, use separate collections instead of making combined modes such as `Dark Compact` and `Light Compact`. Keep the actual theme mechanism and defaults explicit in the library handoff, rather than adding a parallel `Theme` variant to each component.
+4. Prove it with the same linked instance in two scratch frames. Try a contrasting surface/text pair bound to the same semantic roles in each. Set the parent modes, then set and clear an explicit override on one child. Check the visual contrast, same linked main, and separate explicit/resolved readbacks. A one-mode collection verifies binding, not switching; use a file with two modes available on its plan before calling theme inheritance proven. Do not upgrade, publish library changes or alter a production design-system collection just to run this test.
+
+See [Figma’s variable modes guide](https://help.figma.com/hc/en-us/articles/15343816063383-Modes-for-variables). Component variant properties select a component variant; they are not automatically linked to a collection's resolved mode.

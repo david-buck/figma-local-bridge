@@ -51,6 +51,8 @@ Reference boards and new canvas areas must use native Figma structure: create a 
 
 ### Build editable components
 
+For new component definitions, nested controls or variant planning, read [Choosing a Figma component model](references/component-model.md). Reuse a verified main first; use variants for distinct design or prototype states, text/Boolean/swap properties for supported local overrides, and variable modes for proven shared inheritance.
+
 In `figma_bridge_status`, check that the MCP owner and Figma development plugin report matching versions and both advertise `design-system-v1`. If `mcpProcess.role` is `proxy`, another client can still own the port after a restart. Check [the listener PID and parent](../../docs/reference.md#identify-the-bridge-owner-on-macos) and resolve any mismatch warnings. Verify instances in Figma before describing them as linked components.
 
 For these standalone edits and read-only `figma_query_page_nodes` checks with exact `nodeIds`, confirm `design-system-v2` on both sides. See the [Desktop retest](../../docs/reference.md#desktop-retest-on-a-scratch-page).
