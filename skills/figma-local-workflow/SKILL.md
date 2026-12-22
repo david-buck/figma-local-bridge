@@ -70,7 +70,7 @@ For intentional token edits, match the IDs, names, types and `collectionId` in `
 
 Use `figma_get_component_keys` when configuring preferred swaps; use `noFill` for intentionally unfilled shapes. Import approved, trusted local SVG artwork by exact absolute path (`figma_import_svg_files` or `figma_import_svg`); the bridge screens common unsupported content but is not an SVG sandbox. Never send an entire document or an unrelated file.
 
-For buttons and similar controls, follow [Model button states without multiplying variants](references/component-model.md#model-button-states-without-multiplying-variants). Use variables for appearance and inherited theme, a state choice for real per-instance behaviour, and a separate focus indicator when it should coexist with hover.
+Before creating or restructuring a complex component, [model its property contract](references/component-model.md#model-properties-for-complex-components): separate inherited tokens, independent overrides, nested parts and mutually exclusive choices; verify the allowed combinations on placed instances.
 
 ### Group native actions in one call
 
