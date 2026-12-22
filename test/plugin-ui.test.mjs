@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
@@ -14,13 +15,17 @@ function panel(fetch = async () => response({})) {
   const parent = { postMessage({ pluginMessage }) { requests.push(pluginMessage); } };
   const window = {};
   const document = { getElementById: (id) => elements[id] };
-  vm.runInNewContext(ui.match(/<script>([\s\S]+?)<\/script>/)[1], { window, document, parent, fetch });
-  const send = (pluginMessage, source = parent) => window.onmessage({ source, data: { pluginMessage } });
-  const plugin = pluginHost((message) => { messages.push(message); send(message); });
+  vm.runInNewContext(ui.match(/<script>([\s\S]+?)<\/script>/)[1], { window, document, parent, fetch, crypto: webcrypto });
+  const channel = requests[0].panelChannel;
+  const send = (pluginMessage, source = parent) => window.onmessage({ source,
+    data: { pluginMessage: { panelChannel: source === parent ? channel : "unpaired", ...pluginMessage } } });
+  const plugin = pluginHost((message) => { messages.push(message); send(message, null); });
+  plugin.startBridge = () => {};
+  plugin.figma.ui.onmessage(requests[0]);
   const connect = () => { send(session); plugin.bridgeStatus("connected"); };
   const finish = (name, result, elapsedMs = 37) => plugin.bridgeActivity({ name }, "finish",
     { startedAt: 10_000 - elapsedMs, ok: result?.ok !== false, result });
-  return { elements, requests, messages, send, plugin, connect, finish };
+  return { elements, requests, messages, send, plugin, connect, finish, channel };
 }
 
 test("Figma status panel embeds the exact plugin icon", async () => {
@@ -44,6 +49,29 @@ test("plugin UI never stores the token in browser or Figma client storage", () =
   assert.doesNotMatch(ui, /localStorage|sessionStorage|clientStorage/);
   assert.match(ui, /file_comments:read/);
   assert.match(ui, /file_comments:write/);
+});
+
+test("paired Desktop host messages work without a parent source; unpaired and nonlocal payloads cannot connect", async () => {
+  const calls = [];
+  const { channel, send, elements, plugin } = panel(async (url) => {
+    calls.push(url);
+    return response({ bridge: { version: "1.1.3" } });
+  });
+  assert.match(channel, /^[a-f0-9]{32}$/);
+  send(session, null);
+  send({ ...session, panelChannel: "stale" });
+  send({ ...session, panelChannel: channel, bridgeUrl: "https://not-the-local-bridge.invalid" }, null);
+  assert.equal(calls.length, 0);
+  send({ ...session, panelChannel: channel }, null);
+  plugin.bridgeStatus("connected");
+  plugin.updatePanelContext();
+  await flush();
+  assert.equal(elements.status.textContent, "Connected");
+  assert.equal(elements["document-name"].textContent, "Field notes");
+  assert.equal(elements["plugin-version"].textContent, plugin.bridgeContext().pluginVersion);
+  assert.equal(elements["bridge-version"].textContent, "1.1.3");
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(url => url.startsWith("http://localhost:3846/")));
 });
 
 test("panel uses native document context even offline, with a current page fallback", () => {

@@ -127,7 +127,7 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
     };
     context = vm.createContext({ figma: host.figma, __html__: "", fetch: localFetch, setInterval, clearInterval, setTimeout });
     vm.runInContext(await readFile(plugin, "utf8"), context);
-    await host.figma.ui.onmessage({ type: "start" });
+    await host.figma.ui.onmessage({ type: "start", panelChannel: "0".repeat(32) });
     assert.ok(await connected);
     const { client } = proxy ? await connect(bundle) : primary;
     const current = await status(client);

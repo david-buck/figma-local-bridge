@@ -248,6 +248,11 @@
       const apiDetail = byId("api-detail");
       const apiMessage = byId("api-message");
       const apiDetails = byId("api-details");
+      // Desktop host messages need not carry the browser iframe’s parent WindowProxy.
+      // Pair with the sandbox's reply to this panel, not a platform-specific source.
+      const panelChannel = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const bridgeOrigin = "http://localhost:3846";
       let bridgeSession = null;
       let externallyManaged = false;
       let pluginVersion, bridgeVersion;
@@ -307,7 +312,7 @@
       }
 
       async function apiRequest(path, options = {}) {
-        const response = await fetch(`${bridgeSession.bridgeUrl}${path}`, options);
+        const response = await fetch(`${bridgeOrigin}${path}`, options);
         if (!response.ok) throw new Error("Bridge request failed");
         return response.json();
       }
@@ -393,17 +398,20 @@
       saveButton.onclick = () => perform("save");
       testButton.onclick = () => perform("test");
       removeButton.onclick = () => perform("clear");
-      apiDetails.ontoggle = () => parent.postMessage({ pluginMessage: { type: "resize", height: apiDetails.open ? 600 : 250 } }, "*");
+      apiDetails.ontoggle = () => parent.postMessage({ pluginMessage: { type: "resize", panelChannel, height: apiDetails.open ? 600 : 250 } }, "*");
       setBusy(false);
 
       window.onmessage = (event) => {
-        if (event.source !== parent) return;
         const message = event.data?.pluginMessage;
+        if (message?.panelChannel !== panelChannel) return;
         if (message?.type === "bridge-context") {
           byId("document-label").textContent = message.fileName ? "Current file" : "Current page";
           byId("document-name").textContent = message.fileName || message.pageName || "Unavailable";
         } else if (message?.type === "bridge-session") {
-          bridgeSession = { sessionId: message.sessionId, clientId: message.clientId, bridgeUrl: message.bridgeUrl };
+          if (message.bridgeUrl !== bridgeOrigin ||
+              typeof message.sessionId !== "string" || !message.sessionId || message.sessionId.length > 200 ||
+              typeof message.clientId !== "string" || !message.clientId || message.clientId.length > 200) return;
+          bridgeSession = { sessionId: message.sessionId, clientId: message.clientId };
           bridgeVersion = null;
           showVersions();
           setBusy(true);
@@ -419,7 +427,7 @@
           showActivity(message);
         }
       };
-      parent.postMessage({ pluginMessage: { type: "start" } }, "*");
+      parent.postMessage({ pluginMessage: { type: "start", panelChannel } }, "*");
     </script>
   </body>
 </html>

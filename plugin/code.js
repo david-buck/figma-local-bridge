@@ -1,8 +1,7 @@
-figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });
-
 let bridgeGeneration = 0;
+let panelChannel;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.1.2";
+const pluginVersion = "1.1.3";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions"]);
 const mutatingCommands = new Set([
@@ -17,8 +16,12 @@ const mutatingCommands = new Set([
   "setInstanceProperties", "unbindVariables", "runBatch", ...designEdits,
 ]);
 
+function postPanelMessage(message) {
+  if (panelChannel) figma.ui.postMessage({ ...message, panelChannel });
+}
+
 function bridgeStatus(kind) {
-  figma.ui.postMessage({ type: "bridge-status", kind, pluginVersion });
+  postPanelMessage({ type: "bridge-status", kind, pluginVersion });
 }
 
 // The file name is only for this panel. Some plugin contexts deny access
@@ -31,7 +34,7 @@ function updatePanelContext() {
   if (fileName === lastFileName && pageName === lastPageName) return;
   lastFileName = fileName;
   lastPageName = pageName;
-  figma.ui.postMessage({ type: "bridge-context", fileName, pageName });
+  postPanelMessage({ type: "bridge-context", fileName, pageName });
 }
 
 function commandLabel(name) {
@@ -133,11 +136,11 @@ function bridgeActivity(command, phase, { startedAt, ok, result } = {}) {
     message.warning = Boolean(result?.undoWarning || result?.warning || result?.verificationComplete === false);
     message.summary = actionSummary(activity, ok, result);
   }
-  figma.ui.postMessage(message);
+  postPanelMessage(message);
 }
 
 function bridgeProgress(command, progress) {
-  figma.ui.postMessage({ type: "bridge-activity", phase: "progress", ...activityForCommand(command.name), progress: { percent: progress.percent } });
+  postPanelMessage({ type: "bridge-activity", phase: "progress", ...activityForCommand(command.name), progress: { percent: progress.percent } });
 }
 
 function errorMessage(error) {
@@ -261,7 +264,7 @@ async function startBridge() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ sessionId, clientId: bridgeClientId, info: bridgeContext() }),
       });
-      figma.ui.postMessage({ type: "bridge-session", sessionId, clientId: bridgeClientId, bridgeUrl });
+      postPanelMessage({ type: "bridge-session", sessionId, clientId: bridgeClientId, bridgeUrl });
       bridgeStatus("connected");
       while (generation === bridgeGeneration) {
         updatePanelContext();
@@ -4279,6 +4282,12 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
 
 figma.on?.("currentpagechange", updatePanelContext);
 figma.ui.onmessage = async (message) => {
-  if (message.type === "start") startBridge();
-  if (message.type === "resize" && [250, 600].includes(message.height)) figma.ui.resize(380, message.height);
+  if (message?.type === "start" && !panelChannel &&
+      typeof message.panelChannel === "string" && /^[a-f0-9]{32}$/.test(message.panelChannel)) {
+    panelChannel = message.panelChannel;
+    startBridge();
+  }
+  if (message?.type === "resize" && panelChannel && message.panelChannel === panelChannel && [250, 600].includes(message.height)) figma.ui.resize(380, message.height);
 };
+
+figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });

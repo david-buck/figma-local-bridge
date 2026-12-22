@@ -31,9 +31,11 @@ if (process.argv[2] === "--preview") {
   function capture(title, version = pluginVersion) {
     states.push({ title, version, messages: messages.slice() });
   }
+  plugin.startBridge = () => {};
+  await plugin.figma.ui.onmessage({ type: "start", panelChannel: "0".repeat(32) });
   plugin.bridgeStatus("connecting");
   plugin.updatePanelContext();
-  messages.push({ type: "bridge-session", sessionId: "fixture", clientId: "fixture", bridgeUrl: "https://fixture.invalid" });
+  messages.push({ type: "bridge-session", sessionId: "fixture", clientId: "fixture", bridgeUrl: "http://localhost:3846" });
   plugin.bridgeStatus("connected");
   capture("Ready");
   plugin.bridgeActivity({ name: "createComponents" }, "finish", { ok: true, result: { createdNodeIds: ["1", "2", "3"] }, startedAt: 9780 });
@@ -82,7 +84,7 @@ if (process.argv[2] === "--preview") {
     if (!entry || !request) return;
     if (request.type === "resize") entry.frame.height = request.height;
     if (request.type === "start") {
-      for (const pluginMessage of entry.state.messages) event.source.postMessage({ pluginMessage }, "*");
+      for (const pluginMessage of entry.state.messages) event.source.postMessage({ pluginMessage: { ...pluginMessage, panelChannel: request.panelChannel } }, "*");
     }
   };
   const panel = ${scriptValue(panel)};
