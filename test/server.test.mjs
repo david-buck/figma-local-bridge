@@ -1114,6 +1114,20 @@ test("session replacement distinguishes queued and dispatched batch outcomes", a
   }
 });
 
+test("a dispatched batch timeout requires inspection before retry", async () => {
+  const harness = await commandHarness();
+  harness.session.batchContextId = "context";
+  harness.session.info.pageId = "0:1";
+  const pending = harness.send("runBatch", { contextId: "context", pageId: "0:1", steps: [] });
+  await harness.request("GET", "/v1/poll?sessionId=test");
+  harness.expire();
+  await assert.rejects(pending, (error) => {
+    assert.match(error.message, /dispatched.*unknown.*inspect page 0:1.*what landed before retrying/i);
+    assert.doesNotMatch(error.message, /nothing was written/i);
+    return true;
+  });
+});
+
 test("queued timeout removes the command before polling resumes", async () => {
   const harness = await commandHarness();
   const result = harness.send();

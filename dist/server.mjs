@@ -31241,7 +31241,7 @@ var replacedSessionRetentionMs = 5 * 6e4;
 var proxyHealthIntervalMs = 2e3;
 var operationRetentionMs = 60 * 6e4;
 var operationHardTimeoutMs = 30 * 6e4;
-var bridgeVersion = "1.1.5";
+var bridgeVersion = "1.1.6";
 var trackedCompositionCapability = "tracked-composition-v1";
 var compositionImageCapability = "composition-image-audit-v2";
 var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"];
@@ -31365,9 +31365,8 @@ function rejectSession(session, message, status = 409, rememberReplacement = fal
       settleOperation(pending.operation, dispatched ? "unknown" : "failed", new Error(dispatched ? `${message} The operation was dispatched, so its outcome is unknown. Inspect the affected Figma document before retrying.` : `${message} The operation was not dispatched; no changes were made by this command.`));
     } else if (pending.batchPageId || pending.designNodeId) {
       const queued = session.queue.some((command) => command.id === id);
-      const target = pending.batchPageId ? `page ${pending.batchPageId}` : `node ${pending.designNodeId}`;
       const kind = pending.batchPageId ? "batch" : "edit";
-      pending.reject(new Error(queued ? `${message} The ${kind} was not dispatched.` : `${message} The dispatched ${kind} outcome is unknown. Inspect ${target} before retrying.`));
+      pending.reject(new Error(queued ? `${message} The ${kind} was not dispatched.` : pending.batchPageId ? `${message} ${unknownBatchOutcome(pending.batchPageId)}` : `${message} The dispatched edit outcome is unknown. Inspect node ${pending.designNodeId} before retrying.`));
     } else pending.reject(new Error(message));
   }
   session.pending.clear();
@@ -31810,7 +31809,10 @@ var bridge = http.createServer(async (request, response) => {
           settleOperation(pending.operation, "failed", new Error(typeof body.error === "string" ? body.error : "The Figma plugin rejected the command."));
         }
       } else if (body.ok) pending.resolve(body.result);
-      else pending.reject(new Error(typeof body.error === "string" ? body.error : "The Figma plugin rejected the command."));
+      else {
+        const message = typeof body.error === "string" ? body.error : "The Figma plugin rejected the command.";
+        pending.reject(new Error(pending.batchPageId ? `${message} ${unknownBatchOutcome(pending.batchPageId)}` : message));
+      }
       return json2(response, 204);
     }
     return json2(response, 404, { error: "Not found." });
@@ -31844,9 +31846,17 @@ function designEditTarget(name, input) {
 function needsBatchV2(input) {
   return input?.detail !== void 0 || input?.includeIds !== void 0 || Array.isArray(input?.steps) && input.steps.some((step) => step?.action === "importSvgFiles" || step?.action === "setInstanceProperties" || step?.action === "createComponents" && !Array.isArray(step.input?.nodeIds));
 }
+function unknownBatchOutcome(pageId) {
+  return `Batch outcome is unknown. Inspect page ${pageId} to see what landed before retrying only missing edits.`;
+}
+function batchWrites(steps) {
+  return steps.reduce((count, step) => count + (batchActions[step.action]?.writes(step.input) ?? 0), 0);
+}
 function needsBatchV3(input) {
-  if (!Array.isArray(input?.steps)) return false;
-  return input.steps.length > 12 || input.steps.reduce((count, step) => count + (batchActions[step.action]?.writes(step.input) ?? 0), 0) > 32;
+  return Array.isArray(input?.steps) && (input.steps.length > 12 || batchWrites(input.steps) > 32);
+}
+function smallBatchLimit({ steps }) {
+  return `Requested ${steps.length} steps and ${batchWrites(steps)} direct writes. Split into calls of at most 12 steps and 32 direct writes. Nothing was written.`;
 }
 function checkDesignPlugin(name, input, info) {
   const capability = designCapability(name, input);
@@ -31854,7 +31864,7 @@ function checkDesignPlugin(name, input, info) {
     throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks ${capability}. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
   }
   if (name === "runBatch" && needsBatchV3(input) && !info?.capabilities?.includes("ordered-batch-v3")) {
-    throw new Error("Batches above 12 steps or 32 direct writes require ordered-batch-v3. Update and reopen the Figma plugin. No command was sent.");
+    throw new Error(`Larger batches require ordered-batch-v3 on the owner and plugin. ${smallBatchLimit(input)} No command was sent.`);
   }
   if (name === "runBatch" && needsBatchV2(input) && !info?.capabilities?.includes("ordered-batch-v2")) {
     throw new Error("This batch requires ordered-batch-v2. Update and reopen the Figma plugin. No command was sent.");
@@ -31893,7 +31903,7 @@ function sendLocalCommand(name, input, timeoutMs = 3e4) {
       session.pending.delete(id);
       const queuedIndex = session.queue.findIndex((queued) => queued.id === id);
       if (queuedIndex !== -1) session.queue.splice(queuedIndex, 1);
-      const outcome = queuedIndex !== -1 ? "The command was not dispatched and has been removed from the queue. Confirm the bridge plugin is still open and connected." : "The command was dispatched, so its outcome is unknown. Re-read the affected Figma state before retrying.";
+      const outcome = queuedIndex !== -1 ? "The command was not dispatched and has been removed from the queue. Confirm the bridge plugin is still open and connected." : name === "runBatch" ? `The batch was dispatched. ${unknownBatchOutcome(input.pageId)}` : "The command was dispatched, so its outcome is unknown. Re-read the affected Figma state before retrying.";
       reject(new Error(`Figma did not respond within ${Math.round(timeoutMs / 1e3)} seconds. ${outcome}`));
     }, timeoutMs);
     session.pending.set(id, { resolve, reject, timeout, designNodeId: designEditTarget(name, input), ...name === "runBatch" ? { batchPageId: input.pageId } : {} });
@@ -31998,7 +32008,7 @@ async function sendCommand(name, input, timeoutMs = 3e4) {
     return response.result;
   } catch (error51) {
     if (name === "runBatch" && !error51.ownerRejected) {
-      throw new Error(`${error51.message} Batch outcome is unknown. Inspect page ${input.pageId} before retrying.`);
+      throw new Error(`${error51.message} ${unknownBatchOutcome(input.pageId)}`);
     }
     const target = designEditTarget(name, input);
     if (target && !error51.ownerRejected) throw new Error(`${error51.message} Edit outcome is unknown. Inspect node ${target} before retrying.`);
@@ -32056,7 +32066,9 @@ async function requireDesignOwner(name, input) {
   if (!design && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await proxyOwnerStatus();
   const requireCapability = (capability) => {
-    if (!status.bridge.capabilities?.includes(capability)) throw new Error(`Owner lacks ${capability}. ${ownerRestartHint(status.bridge)} No command was sent.`);
+    if (status.bridge.capabilities?.includes(capability)) return;
+    const limit = capability === "ordered-batch-v3" ? `${smallBatchLimit(input)} ` : "";
+    throw new Error(`Owner lacks ${capability}. ${limit}${ownerRestartHint(status.bridge)} No command was sent.`);
   };
   if (design) requireCapability(design);
   if (name === "runBatch") requireCapability(needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1");
@@ -34522,7 +34534,9 @@ var batchLayout = setLayoutSchema.shape;
 var { path: svgPath, parentId: _svgParent, ...svgPlacement } = svgFileFields;
 var batchImport = (wire) => external_exports.strictObject({
   parentId: batchNode.optional(),
-  files: external_exports.array(external_exports.strictObject(wire ? { ...svgPlacement, name: external_exports.string().min(1).max(1e3), svg: external_exports.string().min(1).max(maxSvgFileBytes) } : { ...svgPlacement, path: svgPath })).min(1).max(100)
+  files: external_exports.array(external_exports.strictObject(wire ? { ...svgPlacement, name: external_exports.string().min(1).max(1e3), svg: external_exports.string().min(1).max(maxSvgFileBytes) } : { ...svgPlacement, path: svgPath })).min(1).max(100, {
+    error: ({ input, maximum }) => `Received ${input.length} SVG files. Use one group of up to ${maximum} files per call. Nothing was written.`
+  })
 });
 var batchActions = {
   importSvgFiles: {
@@ -34604,13 +34618,14 @@ function acceptsBatchSource(action, fieldIndex, source) {
 var batchSchema = (wire) => external_exports.strictObject({
   contextId: external_exports.uuid().describe("Copy plugin.batchContextId from a fresh figma_bridge_status result. Expires on reconnect."),
   pageId: nodeId.describe("The page ID confirmed by figma_bridge_status."),
-  steps: external_exports.array(batchStep(wire)).min(1).max(24).describe("Every step requires id, action and input. Put action arguments inside input."),
+  steps: external_exports.array(batchStep(wire)).min(1).max(24, {
+    error: ({ input, maximum }) => `Received ${input.length} steps. Group compatible edits or split into calls of at most ${maximum} steps. Nothing was written.`
+  }).describe("Every step requires id, action and input. Put action arguments inside input."),
   detail: external_exports.literal("summary").optional().describe("Compact successful steps. Failures always retain full ID lists."),
   includeIds: external_exports.array(batchStepId).min(1).max(24).optional().describe("Retain IDs for these step IDs in a summary.")
 }).superRefine(({ steps, detail, includeIds }, ctx) => {
   const previous = /* @__PURE__ */ new Map();
   const consumed = /* @__PURE__ */ new Set();
-  let writes = 0;
   let imports = 0;
   let editedImport = false;
   let svgBytes = 0;
@@ -34621,7 +34636,7 @@ var batchSchema = (wire) => external_exports.strictObject({
     validateBatchFields(step, issue2);
     const count = spec.outputs(step.input, previous);
     if (step.action === "importSvgFiles") {
-      if (++imports > 1) issue2("Only one SVG import group is allowed per batch.");
+      if (++imports > 1) issue2("Use one SVG import group per call, up to 100 files. Nothing was written.");
       if (wire) for (const file2 of step.input.files) {
         const size = Buffer.byteLength(file2.svg);
         if (size > maxSvgFileBytes || (svgBytes += size) > maxSvgBatchBytes) {
@@ -34659,15 +34674,43 @@ var batchSchema = (wire) => external_exports.strictObject({
     }
     const topLevel = ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
     previous.set(step.id, { action: step.action, count, topLevel });
-    writes += spec.writes(step.input);
   });
-  if (writes > 48) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit one batch to at most 48 direct node writes." });
+  const writes = batchWrites(steps);
+  if (writes > 48) ctx.addIssue({ code: "custom", path: ["steps"], message: `Requested ${writes} direct writes. Split into calls of at most 48 direct writes. Nothing was written.` });
   if (includeIds && (!detail || new Set(includeIds).size !== includeIds.length || includeIds.some((id) => !previous.has(id)))) {
     ctx.addIssue({ code: "custom", path: ["includeIds"], message: "Select unique step IDs in summary mode." });
   }
   const metadata = JSON.stringify(wire ? steps.map((step) => step.action === "importSvgFiles" ? { ...step, input: { ...step.input, files: step.input.files.map(({ svg, ...file2 }) => file2) } } : step) : steps);
-  if (Buffer.byteLength(metadata) > 65536) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit batch metadata to 64 KiB total." });
+  const bytes = Buffer.byteLength(metadata);
+  if (bytes > 65536) ctx.addIssue({ code: "custom", path: ["steps"], message: `Step metadata is ${bytes} bytes. Shorten it or split into calls of at most 64 KiB. Nothing was written.` });
+  if (!wire && ctx.issues.length) return explainBatchLimits(steps, writes, bytes, ctx.issues);
 });
+async function explainBatchLimits(steps, writes, bytes, issues) {
+  const oversized = issues.filter((issue2) => issue2.code === "too_big" && issue2.origin === "array" && issue2.maximum === 12);
+  if (!oversized.length) return;
+  let required2 = steps.length;
+  for (const issue2 of oversized) {
+    const { action } = steps[issue2.path[1]];
+    issue2.message = `${action} received ${issue2.input.length} targets, limit ${issue2.maximum} per step. Nothing was written.`;
+    required2 += Math.ceil(issue2.input.length / issue2.maximum) - 1;
+  }
+  if (oversized.length !== issues.length || oversized.some((issue2) => !["renameNodes", "setInstanceProperties"].includes(steps[issue2.path[1]].action))) return;
+  if (bytes + (required2 - steps.length) * 128 > 65536) {
+    oversized[0].message += " Splitting inside this call may exceed the 64 KiB metadata limit. Reduce metadata or use smaller calls.";
+    return;
+  }
+  if (required2 > 12 || writes > 32) {
+    const status = await bridgeStatusForMcp().catch(() => null);
+    const large = [status?.bridge, status?.plugin].every((side) => side?.capabilities?.includes("ordered-batch-v3"));
+    if (required2 > (large ? 24 : 12) || writes > (large ? 48 : 32)) {
+      oversized[0].message += ` Splitting needs ${required2} steps and ${writes} direct writes. Use separate calls within ${large ? "24 steps and 48 writes" : "12 steps and 32 writes"} each.`;
+      return;
+    }
+  }
+  for (const issue2 of oversized) {
+    issue2.message += ` Use ${Math.ceil(issue2.input.length / issue2.maximum)} steps in the same call (${required2} steps and ${writes} direct writes total).`;
+  }
+}
 var batchInputSchema = batchSchema(true);
 var batchToolSchema = batchSchema(false);
 async function prepareBatch(input) {
@@ -34677,7 +34720,9 @@ async function prepareBatch(input) {
       steps.push(step);
       continue;
     }
-    const files = await readSvgFiles(step.input.files);
+    const files = await readSvgFiles(step.input.files).catch((error51) => {
+      throw new Error(`${error51.message} Nothing was written.`);
+    });
     steps.push({ ...step, input: { ...step.input, files } });
   }
   return { ...input, steps };
@@ -34685,7 +34730,7 @@ async function prepareBatch(input) {
 var batchConstraintReadback = external_exports.object(constraintReadback);
 function requireBatchResult(input, result) {
   const invalid = () => {
-    throw new Error(`Incomplete or inconsistent batch reply. Outcome is unknown. Inspect page ${input.pageId} before retrying.`);
+    throw new Error(`Incomplete or inconsistent batch reply. ${unknownBatchOutcome(input.pageId)}`);
   };
   const ids = (values) => Array.isArray(values) && values.every((id) => typeof id === "string" && id.trim()) && new Set(values).size === values.length;
   const matches = (entry, step) => step && entry?.id === step.id && entry.action === step.action;
@@ -34752,7 +34797,7 @@ function batchOutput(input, result) {
 }
 server.registerTool("figma_run_batch", {
   title: "Run ordered Figma actions in one batch",
-  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin; keep batches cohesive to reduce recovery work. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Use setConstraints with constraints-v1 on both sides. For auto-layout overlays, explicitly set layoutPositioning to ABSOLUTE with setLayout first. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
+  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin. Group repeated edits in one step when the action supports a list. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Use setConstraints with constraints-v1 on both sides. For auto-layout overlays, explicitly set layoutPositioning to ABSOLUTE with setLayout first. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect what landed before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
   inputSchema: batchToolSchema
 }, async (input) => {
   try {
