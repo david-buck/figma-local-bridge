@@ -70,6 +70,8 @@ For intentional token edits, match the IDs, names, types and `collectionId` in `
 
 Use `figma_get_component_keys` when configuring preferred swaps; use `noFill` for intentionally unfilled shapes. Import approved, trusted local SVG artwork by exact absolute path (`figma_import_svg_files` or `figma_import_svg`); the bridge screens common unsupported content but is not an SVG sandbox. Never send an entire document or an unrelated file.
 
+For buttons and similar controls, follow [Model button states without multiplying variants](references/component-model.md#model-button-states-without-multiplying-variants). Use variables for appearance and inherited theme, a state choice for real per-instance behaviour, and a separate focus indicator when it should coexist with hover.
+
 ### Group native actions in one call
 
 Use `figma_run_batch` when several small, known-safe edits depend on one another. Read `figma_bridge_status` first; copy its `plugin.batchContextId` to `contextId` and confirmed `plugin.pageId` to `pageId`. Both the bridge and plugin need the `ordered-batch-v1` capability. A reconnect requires a new status read.
