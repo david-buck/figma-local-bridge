@@ -259,7 +259,7 @@ Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds
 }
 ```
 
-The server checks action shapes, supported references and limits before dispatch (12 steps, 32 direct node writes, 64 KiB of step metadata including paths). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
+The server checks action shapes, supported references and limits before dispatch (24 steps, 48 direct node writes, 64 KiB of step metadata including paths). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
 
 The first failure stops the batch. Read `completed`, `failed` and `unattempted`. Inspect `createdNodeIds`, `mutatedNodeIds` and `uncertainNodeIds` on the failed step. An `undoWarning` means Figma could not confirm the undo boundary. Completed edits remain. A timeout, disconnect or inconsistent reply after dispatch leaves the outcome unknown. Recheck the same page and retry only work confirmed missing.
 
@@ -289,7 +289,7 @@ Check that the MCP tool schema, bridge owner and connected plugin support the ne
 
 Use absolute paths to trusted SVGs. The MCP reads and screens the whole group before dispatch. Screening is best effort. Only the markup and placement fields reach Figma. The optional shared `parentId` goes beside `files` and must resolve to an ordinary frame outside components and instances. Omit it for the current page. Auto Layout controls positioning in a layout parent.
 
-One group of up to 100 SVGs (2 MiB each, 24 MiB total) and one conversion of that group have separate limits from the 32 direct writes. Both count toward 12 steps. `allFrom` consumes an entire earlier, unmodified import once. Names and descriptions follow file order. Refer to the resulting components with `{"from":"masters","index":1}`. Conversion can retire the original frame IDs. For example, combine two suitably named components as variants and place a linked instance using its set.
+One group of up to 100 SVGs (2 MiB each, 24 MiB total) and one conversion of that group have separate limits from the 48 direct writes. Both count toward 24 steps. Broadening past 12 steps or 32 direct writes requires ordered-batch-v3 on the bridge owner and Figma plugin. Individual direct actions still allow up to 12 targets. `allFrom` consumes an entire earlier, unmodified import once. Names and descriptions follow file order. Refer to the resulting components with `{"from":"masters","index":1}`. Conversion can retire the original frame IDs. For example, combine two suitably named components as variants and place a linked instance using its set.
 
 ### Update linked instances
 

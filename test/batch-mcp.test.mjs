@@ -256,3 +256,44 @@ test("legacy plugins keep v1 batch success and reject v2 before dispatch", async
   assert.deepEqual(result.completed[0], { id: "rename", action: "renameNodes", mutatedNodeIds: [h.main.id], createdNodeIds: [] });
   assert.equal(h.events.length, 1);
 });
+
+function renamePair(h, length) {
+  return Array.from({ length }, (_, index) => ({
+    id: "rename" + index, action: "renameNodes",
+    input: { renames: [h.main, h.other].map((node) => ({ nodeId: node.id,
+      expectedName: index === 0 ? "Row" : "Row " + index, name: "Row " + (index + 1) })) },
+  }));
+}
+
+test("24 steps and 48 direct writes complete in one verified proxy dispatch", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const steps = renamePair(h, 24);
+  const tooManyWrites = structuredClone(steps);
+  tooManyWrites.at(-1).input.renames.push({ nodeId: h.icon.id, expectedName: "Icon", name: "New Icon" });
+  assert.equal((await h.batch(tooManyWrites)).isError, true);
+  assert.equal((await h.batch(renamePair(h, 25))).isError, true);
+  assert.equal(h.events.length, 0);
+  assert.equal(h.undo, 0);
+  assert.equal(h.main.name, "Row");
+  const r = parse(await h.batch(steps, { ...summary, includeIds: steps.map(({id}) => id) }));
+  assert.equal(r.completed.length, 24);
+  assert.equal(h.events.length, 1);
+  assert.equal(h.undo, 1);
+  assert.equal(h.main.name, "Row 24");
+  assert.equal(h.other.name, "Row 24");
+});
+
+test("larger batches stop before dispatch with an older plugin; original batches still work", async (t) => {
+  const h = await fixture(t, { proxy: true, withoutLargeBatch: true });
+  for (const steps of [renamePair(h, 13), Array.from({length: 3}, (_, i) => ({
+    id: "bulk" + i, action: "renameNodes", input: {renames: Array.from({length: 11}, (_, j) =>
+      ({nodeId: `${i + 2}:${j + 1}`, expectedName: "Old", name: "New"}))},
+  }))]) {
+    const blocked = await h.batch(steps);
+    assert.equal(blocked.isError, true);
+    assert.match(content(blocked), /ordered-batch-v3.*No command was sent/);
+  }
+  assert.equal(h.events.length, 0);
+  const r = parse(await h.batch(renamePair(h, 12)));
+  assert.equal(r.completed.length, 12);
+});

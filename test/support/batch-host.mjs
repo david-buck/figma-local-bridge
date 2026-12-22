@@ -69,7 +69,7 @@ export function resetDocument(host) {
   return host;
 }
 
-export async function openHost({ bundle = serverPath, owner = bundle, plugin = pluginPath, proxy = false, legacy = false } = {}) {
+export async function openHost({ bundle = serverPath, owner = bundle, plugin = pluginPath, proxy = false, legacy = false, withoutLargeBatch = false } = {}) {
   const socket = createServer();
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
   const port = socket.address().port;
@@ -107,9 +107,9 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
     const localFetch = async (url, options = {}) => {
       const { origin, pathname, search } = new URL(url);
       assert.equal(origin, "http://localhost:3846");
-      if (legacy && options.body) {
+      if ((legacy || withoutLargeBatch) && options.body) {
         const body = JSON.parse(options.body);
-        if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => !["ordered-batch-v2", "design-system-v2"].includes(cap));
+        if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => cap !== "ordered-batch-v3" && (!legacy || !["ordered-batch-v2", "design-system-v2"].includes(cap)));
         options.body = JSON.stringify(body);
       }
       if (pathname === "/v1/result" && host.alterReply) {

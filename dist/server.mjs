@@ -31241,10 +31241,10 @@ var replacedSessionRetentionMs = 5 * 6e4;
 var proxyHealthIntervalMs = 2e3;
 var operationRetentionMs = 60 * 6e4;
 var operationHardTimeoutMs = 30 * 6e4;
-var bridgeVersion = "1.1.3";
+var bridgeVersion = "1.1.4";
 var trackedCompositionCapability = "tracked-composition-v1";
 var compositionImageCapability = "composition-image-audit-v2";
-var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"];
+var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3"];
 var exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join2(homedir(), "Pictures", "Figma MCP Exports");
 var preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join2(homedir(), ".figma-local-bridge");
 var preferencesPath = join2(preferencesDirectory, "preferences.json");
@@ -31843,9 +31843,16 @@ function designEditTarget(name, input) {
 function needsBatchV2(input) {
   return input?.detail !== void 0 || input?.includeIds !== void 0 || Array.isArray(input?.steps) && input.steps.some((step) => step?.action === "importSvgFiles" || step?.action === "setInstanceProperties" || step?.action === "createComponents" && !Array.isArray(step.input?.nodeIds));
 }
+function needsBatchV3(input) {
+  if (!Array.isArray(input?.steps)) return false;
+  return input.steps.length > 12 || input.steps.reduce((count, step) => count + (batchActions[step.action]?.writes(step.input) ?? 0), 0) > 32;
+}
 function checkDesignPlugin(name, input, info) {
   if (needsDesignSystemV2(name, input) && !info?.capabilities?.includes("design-system-v2")) {
     throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks design-system-v2. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
+  }
+  if (name === "runBatch" && needsBatchV3(input) && !info?.capabilities?.includes("ordered-batch-v3")) {
+    throw new Error("Batches above 12 steps or 32 direct writes require ordered-batch-v3. Update and reopen the Figma plugin. No command was sent.");
   }
   if (name === "runBatch" && needsBatchV2(input) && !info?.capabilities?.includes("ordered-batch-v2")) {
     throw new Error("This batch requires ordered-batch-v2. Update and reopen the Figma plugin. No command was sent.");
@@ -32045,9 +32052,9 @@ async function requireDesignOwner(name, input) {
   const v2 = needsDesignSystemV2(name, input);
   if (!v2 && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await proxyOwnerStatus();
-  const capability = name === "runBatch" ? needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1" : v2 ? "design-system-v2" : "design-system-v1";
+  const capability = name === "runBatch" ? needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1" : v2 ? "design-system-v2" : "design-system-v1";
   if (!status.bridge.capabilities?.includes(capability)) throw new Error(`Owner lacks ${capability}. ${ownerRestartHint(status.bridge)} No command was sent.`);
-  if (v2 && status.connected) checkDesignPlugin(name, input, status.plugin);
+  if ((v2 || name === "runBatch" && needsBatchV3(input)) && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
   const status = await proxyOwnerStatus();
@@ -34570,9 +34577,9 @@ function acceptsBatchSource(action, fieldIndex, source) {
 var batchSchema = (wire) => external_exports.strictObject({
   contextId: external_exports.uuid().describe("Copy plugin.batchContextId from a fresh figma_bridge_status result. Expires on reconnect."),
   pageId: nodeId.describe("The page ID confirmed by figma_bridge_status."),
-  steps: external_exports.array(batchStep(wire)).min(1).max(12).describe("Every step requires id, action and input. Put action arguments inside input."),
+  steps: external_exports.array(batchStep(wire)).min(1).max(24).describe("Every step requires id, action and input. Put action arguments inside input."),
   detail: external_exports.literal("summary").optional().describe("Compact successful steps. Failures always retain full ID lists."),
-  includeIds: external_exports.array(batchStepId).min(1).max(12).optional().describe("Retain IDs for these step IDs in a summary.")
+  includeIds: external_exports.array(batchStepId).min(1).max(24).optional().describe("Retain IDs for these step IDs in a summary.")
 }).superRefine(({ steps, detail, includeIds }, ctx) => {
   const previous = /* @__PURE__ */ new Map();
   const consumed = /* @__PURE__ */ new Set();
@@ -34625,7 +34632,7 @@ var batchSchema = (wire) => external_exports.strictObject({
     previous.set(step.id, { action: step.action, count });
     writes += spec.writes(step.input);
   });
-  if (writes > 32) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit one batch to at most 32 node writes." });
+  if (writes > 48) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit one batch to at most 48 direct node writes." });
   if (includeIds && (!detail || new Set(includeIds).size !== includeIds.length || includeIds.some((id) => !previous.has(id)))) {
     ctx.addIssue({ code: "custom", path: ["includeIds"], message: "Select unique step IDs in summary mode." });
   }
@@ -34709,7 +34716,7 @@ function batchOutput(input, result) {
 }
 server.registerTool("figma_run_batch", {
   title: "Run ordered Figma actions in one batch",
-  description: "Run 1-12 ordered actions after figma_bridge_status. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
+  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin; keep batches cohesive to reduce recovery work. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
   inputSchema: batchToolSchema
 }, async (input) => {
   try {

@@ -1,7 +1,7 @@
 let bridgeGeneration = 0;
 let panelChannel;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.1.3";
+const pluginVersion = "1.1.4";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions"]);
 const mutatingCommands = new Set([
@@ -167,7 +167,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -3712,7 +3712,7 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
     }
   };
   checkInitialPage();
-  if (!Array.isArray(steps) || steps.length < 1 || steps.length > 12) throw new Error("Batches require 1 to 12 ordered steps.");
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > 24) throw new Error("Batches require 1 to 24 ordered steps.");
   const planned = new Map();
   const consumed = new Set();
   let importGroup;
@@ -3740,7 +3740,7 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
       const count = list ? step.input[list]?.length : 1;
       if (!count || count > 12) throw new Error("Limit each direct action to 1 to 12 targets.");
       writes += count + (step.action === "combineAsVariants" ? 1 : 0);
-      if (writes > 32) throw new Error("Limit one batch to 32 direct writes.");
+      if (writes > 48) throw new Error("Limit one batch to 48 direct writes.");
     }
     const count = group ? planned.get(group).count : spec.outputs(step.input);
     if (step.action === "createComponents" && ["names", "descriptions", "descriptionMarkdowns"].some((key) =>
