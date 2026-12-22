@@ -2719,6 +2719,10 @@ test("the plugin dispatcher validates design edits even without the MCP schemas"
   let lookups = 0;
   figma.getNodeByIdAsync = async () => { lookups++; };
   for (const [name, input] of [
+    ["setConstraints", { horizontal: "MIN", vertical: "MAX" }],
+    ["setConstraints", { nodeId: "1:1", horizontal: "LEFT", vertical: "MAX" }],
+    ["setConstraints", { nodeId: "1:1", horizontal: "MIN", vertical: "MAX", x: 0 }],
+    ["setConstraints", { nodeId: { from: "a" }, horizontal: "MIN", vertical: "MAX" }],
     ["setVariableMode", { nodeId: "1:1", collectionId: "c" }],
     ["setVariableMode", { nodeId: "1:1", collectionId: "c", modeId: false }],
     ["setInstanceExposure", { componentId: "1:1", instanceId: "1:2", exposed: 1 }],
@@ -2727,7 +2731,7 @@ test("the plugin dispatcher validates design edits even without the MCP schemas"
     ["addVariantInteractions", { sourceId: "1:1", connections: [{ trigger: "ON_PRESS", destinationId: "1:2", actions: [] }] }],
   ]) {
     assert.equal(activityForCommand(name).mutating, true);
-    await assert.rejects(execute(name, input), /fields|modeId|boolean|ON_PRESS/);
+    await assert.rejects(execute(name, input), /fields|modeId|boolean|ON_PRESS|constraints/);
   }
   assert.equal(lookups, 0);
 });
@@ -2902,6 +2906,40 @@ test("ordered batch rejects invalid references and wrong pages before any write"
     [{ id: "layout", action: "setLayout", input: { nodeId: "", direction: "horizontal" } }],
   ]) await assert.rejects(execute("runBatch", { pageId: page.id, steps: [frameStep("first"), ...more] }), /Invalid|cannot repeat|expectedName/);
   assert.equal(page.children.length,0);
+});
+
+test("plugin batch preflight checks constraint fields and references before creating any layer", async () => {
+  const { execute, figma } = await loadPluginHelpers();
+  const page = batchFixture(figma);
+  const pin = { nodeId: createdBy("ring"), horizontal: "STRETCH", vertical: "STRETCH" };
+  const ring = frameStep("ring");
+  ring.input.parentId = createdBy("card");
+  for (const input of [
+    { horizontal: "MIN", vertical: "MAX" }, { ...pin, layoutPositioning: "ABSOLUTE" },
+    { ...pin, vertical: "BOTTOM" }, { ...pin, nodeId: " " }, { ...pin, nodeId: createdBy("missing") },
+    { ...pin, nodeId: createdBy("ring", 1) }, { ...pin, nodeId: createdBy("card") },
+  ]) {
+    const steps = [frameStep("card"), ring, { id: "pin", action: "setConstraints", input }];
+    await assert.rejects(execute("runBatch", { pageId: page.id, steps }), /fields|constraints|Invalid reference/);
+    assert.equal(page.children.length, 0);
+  }
+});
+
+test("batch constraints recheck ownership after resolving the exact target", async () => {
+  let replaced = false;
+  const { executeWithHeartbeat, figma } = await loadPluginHelpers({ fetchImpl: async () => ({
+    status: replaced ? 409 : 204, ok: !replaced, json: async () => ({ error: "This plugin session was replaced by a newer Figma connection." }),
+  }) });
+  const page = batchFixture(figma);
+  const node = { id: "9:1", type: "RECTANGLE", parent: { type: "FRAME", parent: page }, constraints: { horizontal: "MIN", vertical: "MIN" } };
+  figma.getNodeByIdAsync = async () => { replaced = true; return node; };
+  const input = { pageId: page.id, steps: [
+    { id: "pin", action: "setConstraints", input: { nodeId: node.id, horizontal: "SCALE", vertical: "MAX" } },
+  ] };
+  const result = await executeWithHeartbeat("session", { name: "runBatch", input });
+  assert.match(result.failed.error, /replaced/);
+  assert.equal(result.failed.mayHaveChangedCanvas, false);
+  assert.deepEqual(node.constraints, { horizontal: "MIN", vertical: "MIN" });
 });
 
 test("batch instance swaps use exact keys and local component IDs while standalone keys can import", async () => {

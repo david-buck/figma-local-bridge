@@ -64,9 +64,27 @@ Keep the IDs returned at each step when building a design system.
 
 Try the workflow on an approved scratch page first. Input checks catch many mistakes before a write, but a Figma error may leave completed edits and part of the failed step in place. Inspect the page before retrying. Automated tests simulate the Figma API.
 
+### Resize reusable overlays
+
+Check the page and look for `constraints-v1` in both `bridge.capabilities` and `plugin.capabilities` from `figma_bridge_status`. This capability covers `figma_set_constraints` and the ordered `setConstraints` action. For targeted reads, also check `design-system-v2`. If either side is stale, [identify the owner](#identify-the-bridge-owner-on-macos) and reload the affected build before editing.
+
+Use `figma_query_page_nodes` with `{"nodeIds":["4:2"]}` to inspect the overlay's `constraints` and `layoutPositioning` where supported. Substitute a verified current-page child ID. A page or section alone provides no containing frame. Groups and Boolean operations lack their own [constraints](https://developers.figma.com/docs/plugins/api/properties/nodes-constraints/). Inspect the individual layers inside them.
+
+In auto layout, an overlay must already be out of flow. If that change is intended, first call `figma_set_layout` with `{"nodeId":"4:2","layoutPositioning":"ABSOLUTE"}`. Changing [layoutPositioning](https://developers.figma.com/docs/plugins/api/properties/nodes-layoutpositioning/) can change the child's coordinates and the parent's size. Check the resulting bounds and establish the intended offsets separately. An ordinary frame with auto layout off needs no positioning change.
+
+For a focus ring that keeps its offsets from all four edges, pass exactly these three fields to `figma_set_constraints`.
+
+```json
+{"nodeId":"4:2","horizontal":"STRETCH","vertical":"STRETCH"}
+```
+
+Each axis accepts one [native value](https://developers.figma.com/docs/plugins/api/Constraints/). `MIN` pins to the left or top, `CENTER` preserves the centre offset, `MAX` pins to the right or bottom, `STRETCH` keeps both edge offsets and `SCALE` resizes proportionally. For example, use `MAX` / `MIN` for a top-right badge or `STRETCH` / `MAX` for a bottom rule.
+
+Only the native constraint pair is assigned. Coordinates, sizing, layout and clipping stay under separate control. Check `previous` and the verified `value`. A matching pair returns an empty `mutatedNodeIds` and creates no undo boundary. Re-read the same ID after an uncertain result. Test the overlay at multiple parent sizes on an approved scratch instance and check clipping and sibling spacing.
+
 ### Modes, nested instances and interactive variants
 
-Check the page in `figma_bridge_status`. Both `bridge.capabilities` and `plugin.capabilities` must include `design-system-v2`. These three tools operate on current-page nodes in standalone calls. The available `figma_run_batch` actions and both batch formats are unchanged. Replace the example IDs with verified IDs from the file.
+Check the page in `figma_bridge_status`. Both `bridge.capabilities` and `plugin.capabilities` must include `design-system-v2`. These three tools operate on current-page nodes in standalone calls. Replace the example IDs with verified IDs from the file.
 
 #### Override a mode or restore inheritance
 
@@ -117,6 +135,7 @@ For a read-only check, call `figma_query_page_nodes` with 1–10 distinct curren
 
 | Pass as `nodeIds` | What to check |
 | --- | --- |
+| Overlay layer, e.g. `["4:2"]` | With `constraints-v1`, check `constraints.horizontal`, `constraints.vertical` and `layoutPositioning` where the layer exposes them. Missing fields give no evidence of a default. |
 | Set and source variant, e.g. `["4:0","4:1"]` | `variantCount` and the first 10 `variants` give sibling IDs and names. For more, use `figma_get_component_keys`. Check `componentSetId`, total `reactionCount`, hover/press `interactionCount` and the first 10 `interactions`. |
 | Placed card, then each returned child | Compare `mainComponentId` and `exposureOwner`. Check `exposedInstanceCount` against the first 10 exposed IDs and names. `propertyKeys` includes up to 20 own keys of at most 300 characters. Check `propertyCount` for omissions. |
 
@@ -163,7 +182,7 @@ An in-place conversion or newly combined set may remain after a later failure. C
 
 The following tools expose specific Figma operations.
 
-- `figma_run_batch` — make one round trip on a verified page and connection. When both the bridge owner and plugin advertise `ordered-batch-v3`, a batch can contain up to 24 ordered steps and 48 direct node writes; otherwise, the limits are 12 steps and 32 direct node writes. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
+- `figma_run_batch` — make one round trip on a verified page and connection. When both the bridge owner and plugin advertise `ordered-batch-v3`, a batch can contain up to 24 ordered steps and 48 direct node writes. Otherwise, the limits are 12 steps and 32 direct node writes. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. With `constraints-v1` on both sides, add [`setConstraints`](#constrain-an-overlay-in-a-batch). Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
 
 - `figma_create_variables` — create or update up to 200 local COLOR, FLOAT, STRING or BOOLEAN variables in one collection per call. Get exact collection and mode names from `figma_list_design_system_assets` → `variables.localCollections`. Match `variables.local[].collectionId` and check values by mode ID with `figma_list_page_tokens`. Matching the collection name, variable name and type keeps the ID. Supply just the mode values or same-type aliases you intend to change. Other modes retain their values. Aliases accept local IDs or names, including forward references within this variable list. A typo in a collection, variable or declared mode name can create a new entry.
 - `figma_bind_variables` — bind variables to numeric, boolean, text and paint properties (`fills`/`strokes` take COLOR variables). Validate first; inspect affected fields after a write failure.
@@ -178,6 +197,7 @@ The following tools expose specific Figma operations.
 - `figma_add_variant_interactions` — [add hover or press connections](#connect-variants) between siblings in one component set.
 - `figma_create_page` — create a page, optionally switching to it.
 - `figma_set_layout` — change only the supplied auto-layout fields (direction, axis sizing and alignment, spacing, wrap, padding, strokes) and child layout fields (sizing, positioning, grow, align). `figma_set_auto_layout` still works for the simple case.
+- `figma_set_constraints` — [set both resize constraints](#resize-reusable-overlays) on a supported child by exact `nodeId`. Requires `horizontal` and `vertical`.
 - `figma_create_component_instance` — also accepts a variant's component ID, or a component set ID with `variantProperties` such as `{size: "md", state: "default"}` (unspecified properties keep the default variant); returns `instanceId` and the instance's own exposed `componentProperties`. `figma_list_design_system_assets` reads a variant's definitions from its component set.
 - `figma_set_instance_properties` — set variant properties and exposed TEXT, BOOLEAN and INSTANCE_SWAP properties on up to 100 instances, so composites can override labels, toggles and swaps.
 - `figma_unbind_variables` — remove bindings using the same fields as `figma_bind_variables`. Check the resolved value after editing. Mixed text bindings require range-aware editing.
@@ -262,6 +282,20 @@ Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds
 The server checks action shapes, supported references and limits before dispatch (24 steps, 48 direct node writes, 64 KiB of step metadata including paths). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
 
 The first failure stops the batch. Read `completed`, `failed` and `unattempted`. Inspect `createdNodeIds`, `mutatedNodeIds` and `uncertainNodeIds` on the failed step. An `undoWarning` means Figma could not confirm the undo boundary. Completed edits remain. A timeout, disconnect or inconsistent reply after dispatch leaves the outcome unknown. Recheck the same page and retry only work confirmed missing.
+
+### Constrain an overlay in a batch
+
+With `ordered-batch-v1` and `constraints-v1` on both sides, these steps target the layer created by `ring` inside a verified auto-layout component. Use them only when taking the overlay out of flow is intended. Verify the resulting offsets separately.
+
+```json
+[
+  {"id":"ring","action":"createFrame","input":{"parentId":"4:1","name":"Focus ring","width":128,"height":48,"noFill":true,"strokeColor":"#3161FF","strokeWeight":2}},
+  {"id":"position","action":"setLayout","input":{"nodeId":{"from":"ring"},"layoutPositioning":"ABSOLUTE"}},
+  {"id":"pin","action":"setConstraints","input":{"nodeId":{"from":"ring","index":0},"horizontal":"STRETCH","vertical":"STRETCH"}}
+]
+```
+
+`setConstraints` accepts a literal ID or a reference to a created layer, counts as one direct write and creates no referenceable output. The full step result includes the resolved `nodeId`, `previous`, `value` and `mutatedNodeIds`. In summary mode retain the creation step's IDs for verification. A rejected step stops the batch and leaves earlier completed edits in place.
 
 ### Import and convert an asset group
 

@@ -8,6 +8,7 @@ Use this when defining a new reusable component, adding variants or exposed cont
 | --- | --- | --- |
 | A label, badge value, or other editable copy | TEXT property bound to the text layer | Exact key, sensible default, and short/long labels on an instance |
 | An optional icon, badge, or other layer | BOOLEAN property on layer visibility | Both values, auto-layout gap when hidden, and any relationships between toggles |
+| A ring, border or badge that follows a resizing parent | [Native overlay constraints](../SKILL.md#resize-reusable-overlays) on the child, with explicit absolute positioning in auto layout | Resize the parent in both axes and check edge offsets, clipping and the positions of adjacent layers |
 | Choosing a reusable icon, badge or other compatible part | INSTANCE_SWAP on a nested instance, with preferred values | Compatible bounds, allowed alternatives, and exact returned property keys |
 | A supported size, hierarchy, state, or prototype destination | A variant, only when it changes structure, behaviour, or a meaningful instance control | Actual allowed tuples, useful defaults, and state transitions; don't generate the full Cartesian product by default |
 | A theme or density shared across multiple descendants | Bound semantic variables; use modes only if the mode selector and inheritance fit the intended editor workflow | A visible difference on a collection with two real modes, including child inheritance after clearing an override |

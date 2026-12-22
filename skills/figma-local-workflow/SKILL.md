@@ -72,6 +72,16 @@ Use `figma_get_component_keys` when configuring preferred swaps; use `noFill` fo
 
 Before creating or restructuring a complex component, [model its property contract](references/component-model.md#model-properties-for-complex-components): separate inherited tokens, independent overrides, nested parts and mutually exclusive choices; verify the allowed combinations on placed instances.
 
+### Resize reusable overlays
+
+For a focus ring, inset border, badge or other overlay, identify the layer and its containing frame or component. Confirm `constraints-v1` on both owner and plugin in `figma_bridge_status`. With `design-system-v2`, use `figma_query_page_nodes` with exact `nodeIds` to check `constraints` and `layoutPositioning` where supported. A top-level layer has no containing frame. For groups or Boolean operations, inspect the individual children.
+
+1. In auto layout, only take a layer out of flow when intended. Explicitly use `figma_set_layout` with `layoutPositioning:"ABSOLUTE"` first and recheck bounds. This change can move the child and resize its parent. Set any intended size or offsets separately.
+2. Give `figma_set_constraints` exactly `nodeId`, `horizontal` and `vertical`. Choose `MIN`, `CENTER`, `MAX`, `STRETCH` or `SCALE` per axis. To keep all four offsets of a focus ring, use `{"nodeId":"4:2","horizontal":"STRETCH","vertical":"STRETCH"}` with the actual layer ID. For a top-right badge, use `MAX` and `MIN`.
+3. Compare `previous` and the verified `value`. A matching pair needs no write. Re-read the ID before retrying an uncertain edit. On an approved scratch instance, vary width and height, toggle optional overlays, and check offsets, clipping and sibling spacing. A visual ring alone provides no keyboard focus behaviour.
+
+In a batch, `setConstraints` needs the same capability and accepts a literal ID or a reference such as `{"from":"ring","index":0}`. Reference the creation step for both `setLayout` and `setConstraints`. See the [ordered overlay example](../../docs/reference.md#constrain-an-overlay-in-a-batch).
+
 ### Group native actions in one call
 
 Use `figma_run_batch` when several small, known-safe edits depend on one another. Read `figma_bridge_status` first; copy its `plugin.batchContextId` to `contextId` and confirmed `plugin.pageId` to `pageId`. Both the bridge and plugin need the `ordered-batch-v1` capability. A reconnect requires a new status read.

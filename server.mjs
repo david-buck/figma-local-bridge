@@ -19,10 +19,10 @@ const replacedSessionRetentionMs = 5 * 60_000;
 const proxyHealthIntervalMs = 2_000;
 const operationRetentionMs = 60 * 60_000;
 const operationHardTimeoutMs = 30 * 60_000;
-const bridgeVersion = "1.1.4";
+const bridgeVersion = "1.1.5";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
-const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3"];
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -518,7 +518,7 @@ const bridge = http.createServer(async (request, response) => {
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 600_000) return json(response, 400, { error: "timeoutMs must be between 1000 and 600000." });
       if (body.tracked) {
         if (body.name === "runBatch") return json(response, 400, { error: "Ordered batches are synchronous commands." });
-        if (needsDesignSystemV2(body.name, body.input)) return json(response, 400, { error: "Design-system commands cannot be tracked." });
+        if (designCapability(body.name, body.input)) return json(response, 400, { error: "Design-system commands cannot be tracked." });
         const result = await sendTrackedLocalCommand(body.name, body.input, {
           operationId: body.operationId,
           waitForCompletion: body.waitForCompletion !== false,
@@ -660,13 +660,16 @@ function needsDesignSystemTools(name, input = {}) {
   return ["createFrame", "createRectangle", "createEllipse", "styleNode"].includes(name) && layout(input);
 }
 
-function needsDesignSystemV2(name, input) {
-  return ["setVariableMode", "setInstanceExposure", "addVariantInteractions"].includes(name) ||
-    (name === "queryPageNodes" && (input?.nodeIds !== undefined || input?.collectionId !== undefined));
+// An action-specific capability supplements the batch format and size checks.
+function designCapability(name, input) {
+  if (name === "setConstraints" || (name === "runBatch" && Array.isArray(input?.steps) &&
+      input.steps.some((step) => step?.action === "setConstraints"))) return "constraints-v1";
+  if (["setVariableMode", "setInstanceExposure", "addVariantInteractions"].includes(name) ||
+      (name === "queryPageNodes" && (input?.nodeIds !== undefined || input?.collectionId !== undefined))) return "design-system-v2";
 }
 
 function designEditTarget(name, input) {
-  if (name === "setVariableMode") return input.nodeId;
+  if (name === "setVariableMode" || name === "setConstraints") return input.nodeId;
   if (name === "setInstanceExposure") return input.instanceId;
   if (name === "addVariantInteractions") return input.sourceId;
 }
@@ -685,8 +688,9 @@ function needsBatchV3(input) {
 }
 
 function checkDesignPlugin(name, input, info) {
-  if (needsDesignSystemV2(name, input) && !info?.capabilities?.includes("design-system-v2")) {
-    throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks design-system-v2. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
+  const capability = designCapability(name, input);
+  if (capability && !info?.capabilities?.includes(capability)) {
+    throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks ${capability}. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
   }
   if (name === "runBatch" && needsBatchV3(input) && !info?.capabilities?.includes("ordered-batch-v3")) {
     throw new Error("Batches above 12 steps or 32 direct writes require ordered-batch-v3. Update and reopen the Figma plugin. No command was sent.");
@@ -713,7 +717,6 @@ function sendLocalCommand(name, input, timeoutMs = 30_000) {
 
   const session = liveSessions[0];
   checkDesignPlugin(name, input, session.info);
-  if (needsDesignSystemV2(name, input)) input = designInputSchemas[name].parse(input);
   if (name === "runBatch") {
     input = batchInputSchema.parse(input);
     if (input.contextId !== session.batchContextId || input.pageId !== session.info?.pageId) {
@@ -721,6 +724,8 @@ function sendLocalCommand(name, input, timeoutMs = 30_000) {
     }
     const { contextId: _, ...canvasInput } = input;
     input = canvasInput;
+  } else if (designCapability(name, input)) {
+    input = designInputSchemas[name].parse(input);
   }
   const id = randomUUID();
   const command = { id, name, input };
@@ -899,13 +904,16 @@ function ownerRestartHint(owner, missingCapability = true) {
 }
 
 async function requireDesignOwner(name, input) {
-  const v2 = needsDesignSystemV2(name, input);
-  if (!v2 && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
+  const design = designCapability(name, input);
+  if (!design && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await proxyOwnerStatus();
-  const capability = name === "runBatch" ? (needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1")
-    : v2 ? "design-system-v2" : "design-system-v1";
-  if (!status.bridge.capabilities?.includes(capability)) throw new Error(`Owner lacks ${capability}. ${ownerRestartHint(status.bridge)} No command was sent.`);
-  if ((v2 || (name === "runBatch" && needsBatchV3(input))) && status.connected) checkDesignPlugin(name, input, status.plugin);
+  const requireCapability = (capability) => {
+    if (!status.bridge.capabilities?.includes(capability)) throw new Error(`Owner lacks ${capability}. ${ownerRestartHint(status.bridge)} No command was sent.`);
+  };
+  if (design) requireCapability(design);
+  if (name === "runBatch") requireCapability(needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1");
+  else if (!design) requireCapability("design-system-v1");
+  if ((design || (name === "runBatch" && needsBatchV3(input))) && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
   const status = await proxyOwnerStatus();
@@ -1992,7 +2000,7 @@ const queryPageNodesSchema = z.object({
   limit: z.number().int().min(1).max(1_000).default(250),
   includeHierarchy: z.boolean().default(false).describe("Return the top-level page tree rather than a flat filtered result."),
   maxDepth: z.number().int().min(0).max(20).default(4).describe("Maximum child depth when includeHierarchy is true."),
-  nodeIds: z.array(nodeId).min(1).max(10).optional().describe("Read exact current-page IDs for variant siblings, hover/press reactions or instance exposure paths. Omit filters and hierarchy."),
+  nodeIds: z.array(nodeId).min(1).max(10).optional().describe("Read exact current-page IDs for constraints, layoutPositioning, variant siblings, hover/press reactions or instance exposure paths. Omit filters and hierarchy."),
   collectionId: tokenId.optional().describe("With nodeIds, also read explicit and resolved mode IDs for this collection."),
 }).refine(({ nodeIds, collectionId, selector, query, nodeTypes, includeHierarchy, limit }) =>
   nodeIds ? !selector && !query && !nodeTypes && !includeHierarchy && nodeIds.length <= limit && new Set(nodeIds).size === nodeIds.length
@@ -2000,7 +2008,7 @@ const queryPageNodesSchema = z.object({
 
 server.registerTool("figma_query_page_nodes", {
   title: "Query Figma page nodes",
-  description: "Read page nodes by selector, query or nodeTypes, or use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (1–10) to inspect component set variants, hover/press reactions and conflicts, or follow exposedInstances on placed instances via mainComponentId, exposureOwner and propertyKeys. Add collectionId for explicit and resolved modes. Read before retrying a design edit.",
+  description: "Read page nodes by selector, query or nodeTypes, or use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (1–10) to inspect component set variants, hover/press reactions and conflicts, or follow exposedInstances on placed instances via mainComponentId, exposureOwner and propertyKeys. With constraints-v1 these exact reads include native constraints and layoutPositioning where supported. Add collectionId for explicit and resolved modes. Read before retrying a design edit.",
   annotations: { readOnlyHint: true },
   inputSchema: queryPageNodesSchema,
 }, async (input) => {
@@ -2694,12 +2702,16 @@ server.registerTool("figma_create_variables", {
   try { return output(await sendCommand("createVariables", input)); } catch (error) { return failure(error); }
 });
 
+const constraintType = z.enum(["MIN", "CENTER", "MAX", "STRETCH", "SCALE"]);
+const constraintPair = z.strictObject({ horizontal: constraintType, vertical: constraintType });
+const layoutPositioning = z.enum(["AUTO", "ABSOLUTE"]);
 const variantConnection = z.strictObject({
   trigger: z.enum(["ON_HOVER", "ON_PRESS"]),
   destinationId: nodeId.describe("A different variant in the source component set."),
 });
 const designInputSchemas = {
   queryPageNodes: queryPageNodesSchema,
+  setConstraints: z.strictObject({ nodeId, ...constraintPair.shape }),
   setVariableMode: z.strictObject({
     nodeId, collectionId: tokenId,
     modeId: tokenId.nullable().describe("A mode ID from this collection, or null to clear the explicit mode and inherit."),
@@ -2727,6 +2739,7 @@ const exposureFields = {
 };
 const inspectedNode = namedNode.extend({
   type: z.string().min(1).max(60), collectionId: tokenId.optional(), ...modeState.partial().shape,
+  constraints: constraintPair.optional(), layoutPositioning: layoutPositioning.optional(),
 });
 const inspectedInteraction = variantConnection.extend({
   destinationId: nodeId.nullable(),
@@ -2777,7 +2790,9 @@ function requireDesignNodes(input, reply) {
   return result;
 }
 
+const constraintReadback = { nodeId, previous: constraintPair, value: constraintPair };
 const designResultSchemas = {
+  setConstraints: designResult.extend(constraintReadback),
   setVariableMode: designResult.extend({
     nodeId, collectionId: tokenId, collectionModeCount: z.number().int().positive(), previous: modeState, ...modeState.shape,
   }),
@@ -2790,6 +2805,11 @@ const designResultSchemas = {
   }),
 };
 
+function constraintsChanged(input, { previous, value }, invalid) {
+  if (value.horizontal !== input.horizontal || value.vertical !== input.vertical) invalid();
+  return previous.horizontal !== value.horizontal || previous.vertical !== value.vertical;
+}
+
 // Never report a write as verified on the strength of a partial or unrelated reply.
 function designEdit(name) {
   return async (input) => {
@@ -2800,7 +2820,9 @@ function designEdit(name) {
       const invalid = () => { throw new Error(`Inconsistent Figma readback. Outcome is unknown. Inspect node ${target} with figma_query_page_nodes and nodeIds before retrying.`); };
       if (!result || designEditTarget(name, result) !== target) invalid();
       let changed;
-      if (name === "setVariableMode") {
+      if (name === "setConstraints") {
+        changed = constraintsChanged(input, result, invalid);
+      } else if (name === "setVariableMode") {
         if (result.collectionId !== input.collectionId || result.explicitModeId !== input.modeId ||
             (input.modeId !== null && result.resolvedModeId !== input.modeId)) invalid();
         changed = result.previous.explicitModeId !== input.modeId;
@@ -2821,6 +2843,12 @@ function designEdit(name) {
     } catch (error) { return failure(error); }
   };
 }
+
+server.registerTool("figma_set_constraints", {
+  title: "Set Figma layer constraints",
+  description: "Set both native resize constraints on one current-page layer inside a frame. Requires constraints-v1. For an auto-layout child, explicitly use figma_set_layout with layoutPositioning ABSOLUTE first. Leaves position, size and layout unchanged. Use STRETCH on both axes for a focus ring. Returns previous and verified value. Inspect with figma_query_page_nodes using nodeIds.",
+  inputSchema: designInputSchemas.setConstraints,
+}, designEdit("setConstraints"));
 
 server.registerTool("figma_set_variable_mode", {
   title: "Set or clear a node's explicit variable mode",
@@ -3104,7 +3132,7 @@ const setLayoutSchema = z.strictObject({
     strokesIncludedInLayout: z.boolean().optional(),
     layoutSizingHorizontal: layoutSizing.optional().describe("Child sizing on the horizontal axis regardless of layout direction."),
     layoutSizingVertical: layoutSizing.optional().describe("Child sizing on the vertical axis regardless of layout direction."),
-    layoutPositioning: z.enum(["AUTO", "ABSOLUTE"]).optional(),
+    layoutPositioning: layoutPositioning.optional(),
     layoutGrow: z.union([z.literal(0), z.literal(1)]).optional(),
     layoutAlign: z.enum(["MIN", "CENTER", "MAX", "STRETCH", "INHERIT"]).optional(),
   }).refine((input) => layoutFieldNames.some((field) => input[field] !== undefined), "Provide at least one layout field to change.");
@@ -3149,6 +3177,7 @@ const batchActions = {
     refs: (a) => a.items.map((item) => item.nodeId), writes: (a) => a.items.length, outputs: () => 0,
   },
   createFrame: { schema: z.strictObject({ ...batchFrame, parentId: batchNode.optional() }), refs: (a) => [a.parentId], writes: () => 1, outputs: () => 1 },
+  setConstraints: { schema: designInputSchemas.setConstraints.extend({ nodeId: batchNode }), refs: (a) => [a.nodeId], writes: () => 1, outputs: () => 0 },
   setLayout: { schema: z.strictObject({ ...batchLayout, nodeId: batchNode }).refine((a) => layoutFieldNames.some((f) => a[f] !== undefined), "Provide at least one field to change."), refs: (a) => [a.nodeId], writes: () => 1, outputs: () => 0 },
   renameNodes: {
     schema: z.strictObject({ renames: z.array(z.strictObject({ ...renameNodesSchema.shape.renames.element.shape, nodeId: batchNode, expectedName: z.string().max(500) })).min(1).max(12) }),
@@ -3248,8 +3277,10 @@ const batchSchema = (wire) => z.strictObject({
       if (consumed.has(value.from)) issue("An import was already converted. Reference its component outputs instead.");
       if (!source || value.index >= source.count) issue(`Reference ${value.from}[${value.index}] must refer to a created node from an earlier step.`);
       else if (!acceptsBatchSource(step.action, fieldIndex, source.action)) issue(`Incompatible reference from ${source.action} to ${step.action}.`);
+      else if (step.action === "setConstraints" && source.topLevel) issue("A top-level layer has no containing frame for constraints. Specify a parentId when creating the layer.");
     }
-    previous.set(step.id, { action: step.action, count });
+    const topLevel = ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
+    previous.set(step.id, { action: step.action, count, topLevel });
     writes += spec.writes(step.input);
   });
   if (writes > 48) ctx.addIssue({ code: "custom", path: ["steps"], message: "Limit one batch to at most 48 direct node writes." });
@@ -3274,6 +3305,8 @@ async function prepareBatch(input) {
   return { ...input, steps };
 }
 
+const batchConstraintReadback = z.object(constraintReadback);
+
 function requireBatchResult(input, result) {
   const invalid = () => {
     throw new Error(`Incomplete or inconsistent batch reply. Outcome is unknown. Inspect page ${input.pageId} before retrying.`);
@@ -3282,7 +3315,8 @@ function requireBatchResult(input, result) {
   const matches = (entry, step) => step && entry?.id === step.id && entry.action === step.action;
   if (typeof result?.ok !== "boolean" || result.pageId !== input.pageId || !Array.isArray(result.completed) || !Array.isArray(result.unattempted)) invalid();
   const known = new Map();
-  const v2 = needsBatchV2(input);
+  const strict = needsBatchV2(input) || designCapability("runBatch", input) !== undefined;
+  const resolve = (ref) => typeof ref === "object" ? known.get(ref.from)?.ids[ref.index] : ref;
   for (const [i, entry] of result.completed.entries()) {
     const step = input.steps[i];
     if (!matches(entry, step) || !ids(entry.createdNodeIds) || !ids(entry.mutatedNodeIds)) invalid();
@@ -3291,32 +3325,37 @@ function requireBatchResult(input, result) {
     if (entry.createdNodeIds.length !== count) invalid();
     const verified = step.action === "setInstanceProperties" ? step.input.items.length
       : step.action === "importSvgFiles" || step.input.nodeIds?.allFrom ? count : undefined;
-    if (v2 && (entry.verifiedCount !== verified || entry.uncertainNodeIds !== undefined || entry.error !== undefined || entry.ok === false)) invalid();
-    const targets = spec.refs(step.input).map((ref) => typeof ref === "object" ? known.get(ref.from)?.ids[ref.index] : ref);
-    const expected = step.action === "combineAsVariants" ? [...entry.createdNodeIds, ...targets]
+    if (strict && (entry.verifiedCount !== verified || entry.uncertainNodeIds !== undefined || entry.error !== undefined || entry.ok === false)) invalid();
+    const targets = spec.refs(step.input).map(resolve);
+    let expected = step.action === "combineAsVariants" ? [...entry.createdNodeIds, ...targets]
       : ["setLayout", "renameNodes", "setInstanceProperties"].includes(step.action) ? targets : [];
+    if (step.action === "setConstraints") {
+      const readback = batchConstraintReadback.safeParse(entry).data;
+      if (!readback || readback.nodeId !== targets[0]) invalid();
+      expected = constraintsChanged(step.input, readback, invalid) ? targets : [];
+    }
     if (entry.mutatedNodeIds.some((id) => !expected.includes(id)) || (step.action !== "renameNodes" && entry.mutatedNodeIds.length !== expected.length)) invalid();
     if (step.action === "setInstanceProperties" && entry.mutatedNodeIds.some((id, i) => id !== targets[i])) invalid();
     known.set(step.id, { count, ids: entry.createdNodeIds });
   }
   const firstIncomplete = result.completed.length;
   if (result.ok) {
-    if (v2 && (result.uncertainNodeIds !== undefined || result.error !== undefined)) invalid();
+    if (strict && (result.uncertainNodeIds !== undefined || result.error !== undefined)) invalid();
     if (firstIncomplete !== input.steps.length || result.failed !== undefined || result.unattempted.length) invalid();
   } else {
     const failed = result.failed;
     if (!matches(failed, input.steps[firstIncomplete]) || typeof failed.error !== "string" || !failed.error.trim() || typeof failed.mayHaveChangedCanvas !== "boolean") invalid();
     for (const field of ["createdNodeIds", "mutatedNodeIds", "uncertainNodeIds"]) if (failed[field] !== undefined && !ids(failed[field])) invalid();
-    if (v2) {
+    if (strict) {
       const step = input.steps[firstIncomplete];
       const created = failed.createdNodeIds ?? [];
       const mutated = failed.mutatedNodeIds ?? [];
       const uncertain = failed.uncertainNodeIds ?? [];
       if (created.length > batchActions[step.action].outputs(step.input, known)) invalid();
       if (!failed.mayHaveChangedCanvas && (created.length || mutated.length || uncertain.length)) invalid();
-      if (step.action === "setInstanceProperties") {
-        const ids = step.input.items.map(({ nodeId }) => typeof nodeId === "string" ? nodeId : known.get(nodeId.from)?.ids[nodeId.index]);
-        if ([...mutated, ...uncertain].some((id) => !ids.includes(id))) invalid();
+      if (step.action === "setInstanceProperties" || step.action === "setConstraints") {
+        const targets = batchActions[step.action].refs(step.input).map(resolve);
+        if ([...mutated, ...uncertain].some((id) => !targets.includes(id))) invalid();
       }
     }
     const remaining = input.steps.slice(firstIncomplete + 1);
@@ -3338,7 +3377,7 @@ function batchOutput(input, result) {
 
 server.registerTool("figma_run_batch", {
   title: "Run ordered Figma actions in one batch",
-  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin; keep batches cohesive to reduce recovery work. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
+  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin; keep batches cohesive to reduce recovery work. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Use setConstraints with constraints-v1 on both sides. For auto-layout overlays, explicitly set layoutPositioning to ABSOLUTE with setLayout first. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
   inputSchema: batchToolSchema,
 }, async (input) => {
   try {

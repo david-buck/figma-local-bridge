@@ -1,9 +1,9 @@
 let bridgeGeneration = 0;
 let panelChannel;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.1.4";
+const pluginVersion = "1.1.5";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions"]);
+const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions", "setConstraints"]);
 const mutatingCommands = new Set([
   "moveResizeReparent", "renameNodes", "updateText", "setTextCase", "deleteNode", "duplicateNode",
   "createSection", "createFrame", "createText", "createRectangle", "createEllipse",
@@ -112,6 +112,7 @@ function actionSummary({ name, label }, ok, result) {
     case "setInstanceProperties": return count("Updated", result.updatedCount, "instance");
     case "setDescription": return count("Set", result.updatedCount, "description");
     case "runBatch": return count("Completed", result.completed, "batch step");
+    case "setConstraints": return result.mutatedNodeIds?.length === 0 ? "Constraints unchanged" : "Set constraints";
     case "setVariableMode":
       if (result.mutatedNodeIds?.length === 0) return "Variable mode unchanged";
       if (result.explicitModeId === undefined) return fallback;
@@ -167,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -242,6 +243,8 @@ async function executeWithHeartbeat(sessionId, command) {
 function commitCommandUndo(name, result) {
   if (!mutatingCommands.has(name)) return;
   if (designEdits.has(name) && !result.mutatedNodeIds.length) return;
+  if (name === "runBatch" && !result.failed?.mayHaveChangedCanvas &&
+      result.completed.every((step) => !step.createdNodeIds.length && !step.mutatedNodeIds.length)) return;
   try {
     figma.commitUndo();
   } catch (error) {
@@ -2493,6 +2496,55 @@ async function applyDesignEdit(pageId, id, previous, next, read, write, report, 
   }
 }
 
+const constraintTypes = ["MIN", "CENTER", "MAX", "STRETCH", "SCALE"];
+
+function validConstraintAxes(value) {
+  return constraintTypes.includes(value?.horizontal) && constraintTypes.includes(value?.vertical);
+}
+
+function validateConstraintsInput(input, allowReference = false) {
+  requireDesignFields(input, ["nodeId", "horizontal", "vertical"]);
+  const ref = allowReference && input.nodeId && typeof input.nodeId === "object" && !Array.isArray(input.nodeId);
+  if (!ref && !designId(input.nodeId)) throw new Error("A valid explicit nodeId is required for constraints.");
+  if (!validConstraintAxes(input)) throw new Error("Invalid constraints. Use MIN, CENTER, MAX, STRETCH or SCALE on both axes.");
+}
+
+function constraintSnapshot(node) {
+  const value = node.constraints;
+  if (!validConstraintAxes(value) || Object.keys(value).some((key) => key !== "horizontal" && key !== "vertical")) {
+    throw new Error(`Node ${node.id} (${node.type}) does not support a valid native constraints pair.`);
+  }
+  // Figma exposes read-only axes. Keep a snapshot and assign the pair as a whole.
+  return { horizontal: value.horizontal, vertical: value.vertical };
+}
+
+async function setConstraints(input, checkContext) {
+  validateConstraintsInput(input);
+  const { nodeId, horizontal, vertical } = input;
+  const pageId = figma.currentPage.id;
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (checkContext) await checkContext();
+  const read = () => {
+    checkDesignNode(node, nodeId, pageId);
+    // Groups and Boolean operations pass their containing frame through to children.
+    let container = node.parent;
+    while (container?.type === "GROUP" || container?.type === "BOOLEAN_OPERATION") container = container.parent;
+    if (!["FRAME", "COMPONENT", "COMPONENT_SET", "INSTANCE", "SLOT", "SLIDE"].includes(container?.type)) {
+      throw new Error(`Node ${nodeId} needs a containing frame. Top-level layers do not support resize constraints.`);
+    }
+    if (!("constraints" in node) || node.type === "GROUP" || node.type === "BOOLEAN_OPERATION") {
+      throw new Error(`Node ${nodeId} (${node.type}) does not support native constraints.`);
+    }
+    if (parentAutoLayout(node) && node.layoutPositioning !== "ABSOLUTE") {
+      throw new Error(`Node ${nodeId} is in auto-layout flow. To take it out of flow, explicitly use figma_set_layout with layoutPositioning "ABSOLUTE" first.`);
+    }
+    return constraintSnapshot(node);
+  };
+  const previous = read();
+  return applyDesignEdit(pageId, nodeId, previous, { horizontal, vertical }, read,
+    (value) => { node.constraints = { ...value }; }, (value) => ({ nodeId, previous, value }));
+}
+
 async function modeCollection(collectionId) {
   if (!designId(collectionId, 300) || typeof figma.variables?.getVariableCollectionByIdAsync !== "function") {
     throw new Error("A valid variable collection ID and collection lookup API are required.");
@@ -2749,6 +2801,8 @@ async function inspectDesignNodes(input) {
   const nodes = targets.map((node, i) => {
     checkDesignNode(node, nodeIds[i], pageId);
     const summary = { id: node.id, name: node.name.slice(0, 120), type: node.type };
+    if ("constraints" in node) summary.constraints = constraintSnapshot(node);
+    if ("layoutPositioning" in node) summary.layoutPositioning = node.layoutPositioning;
     if (collectionId !== undefined) Object.assign(summary, { collectionId }, modeState(node, collectionId));
     if (node.type === "INSTANCE") {
       const owner = exposureOwner(node);
@@ -3674,6 +3728,7 @@ const orderedBatchActions = {
   createFrame: { fields: ["parentId"], outputs: () => 1 },
   renameNodes: { items: "renames", fields: ["nodeId"], outputs: () => 0 },
   setLayout: { fields: ["nodeId"], outputs: () => 0 },
+  setConstraints: { fields: ["nodeId"], outputs: () => 0 },
   createComponents: { arrays: ["nodeIds"], outputs: (input) => input.nodeIds.length },
   combineAsVariants: { arrays: ["componentIds"], outputs: () => 1 },
   createComponentInstance: { fields: ["componentId", "parentId"], outputs: () => 1 },
@@ -3747,6 +3802,7 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         step.input[key] !== undefined && step.input[key].length !== count)) throw new Error("Component metadata must match the output count.");
     if (step.action === "createComponentInstance" && (step.input.componentKey !== undefined || step.input.componentId === undefined)) throw new Error("A batch instance requires a local component or set ID.");
     if (step.action === "setLayout" && step.input.nodeId === undefined) throw new Error("A batch layout action requires an explicit node ID.");
+    if (step.action === "setConstraints") validateConstraintsInput(step.input, true);
     if (step.action === "renameNodes" && (!Array.isArray(step.input.renames) || step.input.renames.some((item) => typeof item?.expectedName !== "string"))) {
       throw new Error("Each batch rename requires expectedName.");
     }
@@ -3764,13 +3820,15 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         if (!source || consumed.has(reference.from) || Object.keys(reference).some((k) => k !== "from" && k !== "index") ||
           !Number.isInteger(index) || index < 0 || index >= source.count ||
           !acceptsBatchSource(step.action, targets.size, source.action)) invalid();
+        if (step.action === "setConstraints" && source.topLevel) throw new Error("Top-level layers need a containing frame for constraints. No steps ran.");
         key = `step:${reference.from}:${index}`;
       }
       if (targets.has(key)) throw new Error("A batch action cannot repeat the same target.");
       targets.add(key);
       return reference;
     });
-    planned.set(step.id, { action: step.action, count, group });
+    const topLevel = ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
+    planned.set(step.id, { action: step.action, count, group, topLevel });
   }
 
   let pageChanged = false;
@@ -3795,9 +3853,8 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         const input = group ? { ...step.input, nodeIds: resultsByStep.get(group) } : mapBatchNodeIds(spec, step.input, (value) => {
           const id = value === undefined || typeof value === "string" ? value : resultsByStep.get(value.from)?.[value.index ?? 0];
           if (value !== undefined && !id) throw new Error("Previous step did not return the referenced node.");
-          // The instance handler uses an exact async lookup and verifies
-          // page ancestry. Avoid walking the whole page for each target.
-          if (id && step.action !== "setInstanceProperties") sceneNode(id);
+          // These handlers do their own exact lookup and page ancestry check.
+          if (id && step.action !== "setInstanceProperties" && step.action !== "setConstraints") sceneNode(id);
           return id;
         });
         attempted = true;
@@ -3825,12 +3882,14 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         }
         resultsByStep.set(step.id, createdNodeIds);
         completed.push({ id: step.id, action: step.action, createdNodeIds, mutatedNodeIds: nodeIds(result?.mutatedNodeIds),
+          ...(step.action === "setConstraints" ? { nodeId: result.nodeId, previous: result.previous, value: result.value } : {}),
           ...(result.verifiedCount !== undefined ? { verifiedCount: result.verifiedCount } : {}) });
       } catch (error) {
         return {
           ok: false, pageId, completed,
           failed: {
-            id: step.id, action: step.action, error: errorMessage(error), mayHaveChangedCanvas: attempted,
+            id: step.id, action: step.action, error: errorMessage(error),
+            mayHaveChangedCanvas: step.action === "setConstraints" ? Boolean(error?.uncertainNodeIds?.length) : attempted,
             createdNodeIds: nodeIds(error?.createdNodeIds), mutatedNodeIds: nodeIds(error?.mutatedNodeIds),
             uncertainNodeIds: nodeIds(error?.uncertainNodeIds),
           },
@@ -4263,6 +4322,7 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   if (name === "componentProperties") return componentProperties(input);
   if (name === "createPage") return createPage(input);
   if (name === "setLayout") return setLayout(input);
+  if (name === "setConstraints") return setConstraints(input, checkContext);
   if (name === "setDescription") return setDescription(input);
   if (name === "importSvgFiles") return importSvgFiles(input);
   if (name === "setInstanceProperties") return setInstanceProperties(input);

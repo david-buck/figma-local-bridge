@@ -176,6 +176,8 @@ test("last action uses returned counts and verified changes, including zero and 
     ["setInstanceProperties", { updatedCount: 2 }, "Updated 2 instances"],
     ["setVariableMode", { mutatedNodeIds: [], explicitModeId: null }, "Variable mode unchanged"],
     ["setVariableMode", { mutatedNodeIds: ["1:2"], explicitModeId: null }, "Cleared variable mode"],
+    ["setConstraints", { mutatedNodeIds: [] }, "Constraints unchanged"],
+    ["setConstraints", { mutatedNodeIds: ["1:2"] }, "Set constraints"],
     ["setInstanceExposure", { mutatedNodeIds: ["1:2"], isExposedInstance: false }, "Removed instance exposure"],
     ["addVariantInteractions", { reactionCount: 4, connections: [{ added: false }, { added: true }] }, "Added 1 variant interaction"],
     ["runBatch", { completed: [{}, {}] }, "Completed 2 batch steps"],

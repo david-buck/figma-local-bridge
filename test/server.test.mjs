@@ -267,7 +267,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     "figma_set_text_case", "figma_inspect_canvas_layout", "figma_create_section", "figma_rename_nodes",
     "figma_create_variables", "figma_bind_variables", "figma_create_text_styles", "figma_create_effect_styles", "figma_create_paint_styles", "figma_apply_styles",
     "figma_create_components", "figma_set_description", "figma_combine_as_variants", "figma_component_properties", "figma_create_page", "figma_set_layout",
-    "figma_import_svg", "figma_import_svg_files",
+    "figma_import_svg", "figma_import_svg_files", "figma_set_constraints",
     "figma_set_instance_properties", "figma_unbind_variables", "figma_get_component_keys", "figma_duplicate_node", "figma_query_page_nodes",
   ]) {
     assert.ok(toolNames.has(name), `${name} should be advertised`);
@@ -1226,7 +1226,7 @@ const proxyProcess = {
 
 test("status distinguishes a stale listener from a stale plugin, even on matching versions", async () => {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
-  const capabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"];
+  const capabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"];
   const bridge = { role: "owner", processId: 101, version: "current", capabilities };
   const plugin = { pluginVersion: "current", capabilities };
   const proxy = vm.createContext({
@@ -1276,9 +1276,17 @@ test("design edits reject an old owner before forwarding and identify the target
     await assert.rejects(proxy.sendCommand(name, { nodeIds: ["1:2"] }), /design-system-v2.*PID 101.*:3846.*version old.*proxy.*lsof.*no command was sent/i);
   }
   assert.equal(commands, 0);
-  capabilities.push("design-system-v2");
+  capabilities.push("design-system-v2", "ordered-batch-v1", "ordered-batch-v3");
+  const input = { nodeId: "1:2", horizontal: "MIN", vertical: "SCALE" };
+  const batch = { steps: [{ id: "pin", action: "setConstraints", input }] };
+  for (const [name, args] of [["setConstraints", input], ["runBatch", batch]]) {
+    await assert.rejects(proxy.sendCommand(name, args), /Owner lacks constraints-v1.*PID 101.*no command was sent/i);
+  }
+  assert.equal(commands, 0);
+  capabilities.push("constraints-v1");
+  await assert.rejects(proxy.sendCommand("setConstraints", input), /unknown.*1:2/);
   await assert.rejects(proxy.sendCommand("setInstanceExposure", { instanceId: "1:2" }), /unknown.*1:2/);
-  assert.equal(commands, 1);
+  assert.equal(commands, 2);
 });
 
 test("a proxy refuses an old owner before sending a tracked command", async () => {

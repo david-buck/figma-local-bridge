@@ -8,6 +8,11 @@ const mode = "figma_set_variable_mode";
 const expose = "figma_set_instance_exposure";
 const interact = "figma_add_variant_interactions";
 const query = "figma_query_page_nodes";
+const constrain = "figma_set_constraints";
+const batch = "figma_run_batch";
+const stretch = { horizontal: "STRETCH", vertical: "STRETCH" };
+const minimum = { horizontal: "MIN", vertical: "MIN" };
+const pin = (nodeId, axes = stretch) => ({ id: "pin", action: "setConstraints", input: { nodeId, ...axes } });
 const collectionId = "VariableCollectionId:2:1";
 const light = "2:2", dark = "2:3";
 
@@ -24,6 +29,7 @@ async function fixture(t, options) {
     return node;
   };
   h.figma.getNodeByIdAsync = async (id) => nodes.get(id) ?? null;
+  page.findOne = (test) => { h.scans++; return [...nodes.values()].find(test) ?? null; };
   h.read = async (nodeIds, extra) => (await ok(h, query, { nodeIds, ...extra })).nodes;
   return h;
 }
@@ -50,15 +56,23 @@ test("new MCP schemas reject ambiguous, over-limit and arbitrary inputs before d
   const h = await fixture(t, { proxy: true });
   const status = await ok(h, "figma_bridge_status", {});
   for (const side of [status.bridge, status.plugin]) {
-    for (const cap of ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2"]) {
+    for (const cap of ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"]) {
       assert.ok(side.capabilities.includes(cap));
     }
   }
   const { tools } = await h.list();
   for (const name of [mode, expose, interact]) assert.ok(tools.some((tool) => tool.name === name));
+  const schema = tools.find((tool) => tool.name === constrain).inputSchema;
+  assert.deepEqual(schema.required.sort(), ["horizontal", "nodeId", "vertical"]);
+  assert.deepEqual(Object.keys(schema.properties).sort(), schema.required);
+  assert.equal(schema.additionalProperties, false);
+  for (const axis of ["horizontal", "vertical"]) {
+    assert.deepEqual(schema.properties[axis].enum, ["MIN", "CENTER", "MAX", "STRETCH", "SCALE"]);
+  }
   const inspector = tools.find((tool) => tool.name === query);
   assert.equal(inspector.annotations.readOnlyHint, true);
   assert.match(inspector.description, /nodeIds.*variants.*reactions.*exposedInstances/);
+  assert.match(inspector.description, /constraints.*layoutPositioning/);
   for (const [name, input] of [
     [mode, { nodeId: "1:1", collectionId }], [mode, { ...setMode, collectionId: " " }],
     [mode, { ...setMode, modeId: "" }], [mode, { ...setMode, clear: true }],
@@ -87,6 +101,215 @@ test("a design-system-v1 plugin receives no new commands from a proxy", async (t
     await fails(h, name, input, /design-system-v2.*no command was sent/i);
   }
   assert.deepEqual(h.events, []);
+});
+
+test("invalid constraints and batch references fail preflight before dispatch", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const create = { id: "ring", action: "createFrame", input: { name: "Ring", parentId: h.main.id } };
+  const ref = { from: "ring" };
+  const steps = (...steps) => ({ ...h.identity, steps });
+  const nodeId = h.main.id;
+  for (const input of [
+    stretch, { nodeId, horizontal: "MIN" }, { nodeId, vertical: "MAX" }, { nodeId: " ", ...stretch },
+    { nodeId, ...stretch, horizontal: "LEFT_RIGHT" }, { nodeId, ...stretch, vertical: "stretch" },
+    { nodeId, ...stretch, x: 0 }, { nodeId, ...stretch, layoutPositioning: "ABSOLUTE" },
+  ]) {
+    await fails(h, constrain, input);
+    await fails(h, batch, steps(create, { ...pin(ref), input }));
+  }
+  await fails(h, constrain, pin(ref).input);
+  for (const args of [
+    steps(pin(ref), create), steps(create, pin({ ...ref, index: 1 })), steps(create, pin({ ...ref, path: "x" })),
+    steps(create, pin(ref), { ...pin({ from: "pin" }), id: "again" }),
+    steps({ ...create, input: { name: "Top-level" } }, pin(ref)),
+  ]) await fails(h, batch, args);
+  for (const tracked of [true, false]) {
+    const reply = await fetch(h.base + "/v1/mcp-command", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "setConstraints", input: { nodeId, ...stretch, ...(!tracked && { x: 0 }) }, tracked }) });
+    assert.equal(reply.status, 400);
+    await reply.text();
+  }
+  assert.deepEqual(h.events, []);
+  assert.equal(h.undo, 0);
+});
+
+test("an older plugin blocks standalone and ordered constraints before dispatch and still accepts ordinary batches", async (t) => {
+  for (const proxy of [false, true]) {
+    const h = await fixture(t, { proxy, withoutConstraints: true });
+    const rename = { id: "rename", action: "renameNodes", input: { renames: [{ nodeId: h.main.id, expectedName: "Row", name: "Card" }] } };
+    const target = pin(h.main.id);
+    const missing = /plugin.*lacks constraints-v1.*no command was sent/i;
+    await fails(h, constrain, target.input, missing);
+    await fails(h, batch, { ...h.identity, steps: [rename, target] }, missing);
+    assert.deepEqual(h.events, []);
+    assert.equal(h.undo, 0);
+    assert.equal(h.main.name, "Row");
+    await ok(h, batch, { ...h.identity, steps: [rename] });
+    assert.equal((await h.read([h.main.id]))[0].name, "Card");
+  }
+});
+
+function overlay(h) {
+  const parent = h.add("FRAME", undefined, { layoutMode: "HORIZONTAL" });
+  const node = h.add("RECTANGLE", parent, { layoutPositioning: "ABSOLUTE", layoutSizingHorizontal: "FIXED",
+    layoutSizingVertical: "FIXED", x: -3, y: -3, width: 126, height: 50 });
+  let state = Object.freeze({ ...minimum });
+  const writes = [];
+  Object.defineProperty(node, "constraints", {
+    configurable: true, get: () => state,
+    set(value) {
+      state = Object.freeze({ ...value });
+      writes.push(state);
+    },
+  });
+  return { node, parent, writes, input: pin(node.id).input };
+}
+
+test("a focus ring stretches on both axes with exact readback, unchanged geometry and no undo on retry", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const { node, parent, input, writes } = overlay(h);
+  const bounds = () => [node.x, node.y, node.width, node.height, node.layoutSizingHorizontal, node.layoutSizingVertical];
+  const before = bounds();
+  const result = await ok(h, constrain, input);
+  assert.deepEqual(result, { pageId: h.identity.pageId, nodeId: node.id, previous: minimum, value: stretch, mutatedNodeIds: [node.id] });
+  const [read] = await h.read([node.id]);
+  assert.deepEqual(read.constraints, stretch);
+  assert.equal(read.layoutPositioning, "ABSOLUTE");
+  assert.deepEqual(bounds(), before);
+  assert.equal(parent.layoutMode, "HORIZONTAL");
+  assert.deepEqual(h.figma.currentPage.selection, []);
+  assert.deepEqual((await ok(h, constrain, input)).mutatedNodeIds, []);
+  assert.deepEqual(writes, [stretch]);
+  assert.equal(h.undo, 1);
+  assert.equal(h.scans, 0);
+  parent.layoutMode = "NONE";
+  node.layoutPositioning = "AUTO";
+  const badge = { horizontal: "MAX", vertical: "CENTER" };
+  assert.deepEqual((await ok(h, constrain, { nodeId: node.id, ...badge })).value, badge);
+  assert.deepEqual((await h.read([node.id]))[0].constraints, badge);
+  assert.equal(node.layoutPositioning, "AUTO");
+});
+
+test("constraints add one direct write without raising the original batch limits", async (t) => {
+  const h = await fixture(t, { proxy: true, withoutLargeBatch: true });
+  const { node, writes } = overlay(h);
+  const pins = Array.from({ length: 13 }, (_, i) => ({ ...pin(node.id), id: "pin" + i }));
+  const rename = (id, count) => ({ id, action: "renameNodes", input: {
+    renames: Array.from({ length: count }, (_, i) => ({ nodeId: "5:" + i, name: "New", expectedName: "Old" })),
+  } });
+  for (const steps of [pins, [rename("a", 12), rename("b", 12), rename("c", 8), pin(node.id)]]) {
+    await fails(h, batch, { ...h.identity, steps }, /ordered-batch-v3.*No command was sent/);
+  }
+  assert.deepEqual(h.events, []);
+  const reply = await ok(h, batch, { ...h.identity, steps: pins.slice(0, 12) });
+  assert.equal(reply.completed.length, 12);
+  assert.deepEqual(writes, [stretch]);
+  assert.equal(h.scans, 0);
+  assert.equal(h.undo, 1);
+});
+
+test("constraints reject in-flow, unsupported, top-level, invalid and stale targets without writes or undo", async (t) => {
+  const h = await fixture(t);
+  const { node, parent, writes, input } = overlay(h);
+  node.layoutPositioning = "AUTO";
+  for (const layout of ["HORIZONTAL", "VERTICAL", "GRID"]) {
+    parent.layoutMode = layout;
+    await fails(h, constrain, input, /figma_set_layout.*ABSOLUTE/);
+    assert.equal(node.layoutPositioning, "AUTO");
+  }
+  const stopped = await h.call(batch, { ...h.identity, steps: [pin(node.id), { ...pin(parent.id), id: "never" }] });
+  assert.equal(stopped.isError, true);
+  const failure = JSON.parse(stopped.content[0].text);
+  assert.equal(failure.failed.mayHaveChangedCanvas, false);
+  assert.deepEqual(failure.unattempted.map((s) => s.id), ["never"]);
+  assert.match(failure.failed.error, /ABSOLUTE/);
+  parent.layoutMode = "NONE";
+  parent.constraints = minimum;
+  await fails(h, constrain, pin(parent.id).input, /top-level/i);
+  assert.deepEqual(parent.constraints, minimum);
+  const group = h.add("GROUP", parent, { layoutPositioning: "AUTO" });
+  const [summary] = await h.read([group.id]);
+  assert.equal(summary.constraints, undefined);
+  assert.equal(summary.layoutPositioning, "AUTO");
+  for (const target of [group, h.add("BOOLEAN_OPERATION", parent), h.add("RECTANGLE", parent)]) {
+    await fails(h, constrain, pin(target.id).input, /support/);
+    assert.equal("constraints" in target, false);
+  }
+  const bad = h.add("FRAME", parent, { constraints: { horizontal: "LEFT", vertical: "MIN" } });
+  await fails(h, constrain, pin(bad.id).input, /support/);
+  assert.equal(bad.constraints.horizontal, "LEFT");
+  node.parent = h.add("SECTION");
+  await fails(h, constrain, input, /containing frame/);
+  node.parent = { type: "PAGE", id: "0:2" };
+  await fails(h, constrain, input, /original page/);
+  node.parent = parent;
+  await fails(h, constrain, pin("missing").input, /unavailable/);
+  h.figma.getNodeByIdAsync = async () => node;
+  await fails(h, constrain, pin("wrong").input, /unavailable/);
+  h.figma.getNodeByIdAsync = async () => { h.figma.currentPage = { ...h.figma.currentPage, id: "0:2" }; return node; };
+  await fails(h, constrain, input, /original page/);
+  assert.deepEqual(writes, []);
+  assert.equal(h.undo, 0);
+});
+
+test("constraint recovery verifies a rejected write and never overwrites an unrelated native value", async (t) => {
+  const h = await fixture(t);
+  const { node, input, writes } = overlay(h);
+  const { set } = Object.getOwnPropertyDescriptor(node, "constraints");
+  Object.defineProperty(node, "constraints", { set(value) { set(value); throw Error("Setter failed"); } });
+  await fails(h, constrain, input, /Setter failed.*Previous value verified/);
+  assert.deepEqual(writes, [stretch, minimum]);
+  Object.defineProperty(node, "constraints", { set() {} });
+  await fails(h, constrain, input, /readback.*Previous value verified/);
+  const other = { horizontal: "CENTER", vertical: "SCALE" };
+  Object.defineProperty(node, "constraints", { set() { set(other); } });
+  const reply = await h.call(batch, { ...h.identity, steps: [pin(node.id)], detail: "summary" });
+  assert.equal(reply.isError, true);
+  const { failed } = JSON.parse(reply.content[0].text);
+  assert.match(failed.error, /readback.*unknown.*Inspect node/);
+  assert.deepEqual(failed.uncertainNodeIds, [node.id]);
+  assert.equal(failed.mayHaveChangedCanvas, true);
+  assert.deepEqual(writes, [stretch, minimum, other]);
+});
+
+test("ordered createFrame, explicit ABSOLUTE and setConstraints resolve from and verify before compacting", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const parent = h.add("FRAME", undefined, { layoutMode: "VERTICAL", appendChild(node) {
+    node.parent.children.splice(node.parent.children.indexOf(node), 1);
+    this.children.push(node);
+    node.parent = this;
+  } });
+  h.figma.createFrame = () => h.add("FRAME", undefined, {
+    layoutPositioning: "AUTO", constraints: minimum, resize(w, h) { this.width = w; this.height = h; },
+  });
+  const ref = { from: "ring" };
+  const steps = [
+    { id: "ring", action: "createFrame", input: { name: "Ring", parentId: parent.id, x: -2, y: -2 } },
+    { id: "absolute", action: "setLayout", input: { nodeId: ref, layoutPositioning: "ABSOLUTE" } },
+    pin(ref),
+  ];
+  const result = await ok(h, batch, { ...h.identity, steps });
+  const [id] = result.completed[0].createdNodeIds;
+  assert.deepEqual(result.completed[2], { id: "pin", action: "setConstraints", nodeId: id, previous: minimum, value: stretch,
+    createdNodeIds: [], mutatedNodeIds: [id] });
+  assert.equal(h.events.length, 1);
+  assert.equal(h.undo, 1);
+  const [read] = await h.read([id]);
+  assert.deepEqual(read.constraints, stretch);
+  assert.equal(read.layoutPositioning, "ABSOLUTE");
+  const retry = { ...h.identity, steps: [pin(id)], detail: "summary", includeIds: ["pin"] };
+  const repeated = await ok(h, batch, retry);
+  assert.deepEqual(repeated.completed[0].mutatedNodeIds, []);
+  assert.equal(repeated.completed[0].mutated, 0);
+  assert.equal(h.undo, 1);
+  for (const alter of [
+    (entry) => { entry.value.vertical = "MIN"; }, (entry) => { delete entry.previous; },
+    (entry) => { entry.nodeId = h.other.id; }, (entry) => { entry.mutatedNodeIds = [id]; },
+  ]) {
+    h.alterReply = (r) => alter(r.completed[0]);
+    await fails(h, batch, retry, /inconsistent batch reply.*unknown/i);
+  }
+  assert.equal(h.undo, 1);
 });
 
 function modes(h) {
@@ -406,10 +629,15 @@ test("rejected reaction writes restore only the exact attempted value and never 
 
 test("the MCP rejects inconsistent success replies and preserves IDs on an undo warning", async (t) => {
   const h = await fixture(t);
+  const ring = overlay(h);
   const edit = modes(h);
   const nestedEdit = nested(h);
   const connections = variants(h);
   for (const [name, args, alter] of [
+    [constrain, ring.input, (r) => { r.value.horizontal = "MIN"; }],
+    [constrain, ring.input, (r) => { r.previous.vertical = "BOTTOM"; }],
+    [constrain, ring.input, (r) => { r.mutatedNodeIds = [ring.node.id]; }],
+    [constrain, ring.input, (r) => { r.nodeId = h.main.id; }],
     [mode, edit.args, (r) => { r.explicitModeId = null; }],
     [expose, nestedEdit.args, (r) => { r.componentId = h.icon.id; }],
     [expose, nestedEdit.args, (r) => { r.exposedInstancesOf = h.main.id; }],
@@ -423,6 +651,10 @@ test("the MCP rejects inconsistent success replies and preserves IDs on an undo 
   const result = await ok(h, mode, { ...edit.args, modeId: null });
   assert.deepEqual(result.mutatedNodeIds, [edit.node.id]);
   assert.match(result.undoWarning, /Undo unavailable/);
+  const reset = await ok(h, constrain, { nodeId: ring.node.id, ...minimum });
+  assert.deepEqual(reset.mutatedNodeIds, [ring.node.id]);
+  assert.deepEqual(reset.value, minimum);
+  assert.match(reset.undoWarning, /Undo unavailable/);
 });
 
 test("targeted inspection bounds the summaries and rejects unrelated, oversized or incomplete readback", async (t) => {
@@ -441,6 +673,9 @@ test("targeted inspection bounds the summaries and rejects unrelated, oversized 
   assert.doesNotMatch(JSON.stringify(nodes), /private/);
   for (const alter of [
     (r) => r.nodes.reverse(),
+    (r) => { r.nodes[0].constraints = { horizontal: "MIN" }; },
+    (r) => { r.nodes[0].constraints = { ...stretch, x: 2 }; },
+    (r) => { r.nodes[0].layoutPositioning = "FIXED"; },
     (r) => { r.nodes[0].exposedInstanceCount = 1; },
     (r) => { r.nodes[1].reactions = [other]; },
     (r) => { r.nodes[0].propertyKeys.push("extra"); },
