@@ -4,6 +4,19 @@ The [README](../README.md) has setup and the quickest review path. The bundled [
 
 ## Workflows
 
+### Identify the bridge owner on macOS
+
+In `figma_bridge_status`, `bridge` describes the listener and `mcpProcess` describes this client's server. When `mcpProcess.role` is `proxy`, restarting that client alone can leave an older owner running in another client, such as Codex. Compare both versions, `plugin.pluginVersion` and the required capabilities. Builds with the same version can have different capabilities. A connected plugin can still lack a tool.
+
+For the default port, run these read-only checks. Replace `PID,PPID` with the listener and parent numbers from the first command.
+
+```sh
+lsof -nP -R -iTCP:3846 -sTCP:LISTEN
+ps -p PID,PPID -o pid,ppid,etime,command
+```
+
+Match the PID to `bridge.processId` and confirm the parent client and bundle path. Let active edits finish. Restart the verified owner's `figma_local` server with the updated bundle through that client. Other proxies can take over, so recheck the PID and warnings. If the plugin is stale, reopen it from the matching development manifest. Confirm one connection, the intended page and both capability lists. Refresh `plugin.batchContextId` after reconnecting. Leave unrelated processes and global configuration alone.
+
 ### Design-system preference workflow
 
 `figma_get_user_preferences` returns only choices the user explicitly confirmed. When choosing assets, prefer a matching scoped preference, then a linked component already used in the file, then another verified component/style/token, and construct from raw values only as a fallback. Use `figma_create_component_instance` and `figma_apply_design_style` to preserve linkage.
@@ -46,10 +59,116 @@ Keep the IDs returned at each step when building a design system.
 
 1. `figma_create_page` for each area (foundations, components), then `figma_create_variables` for colour, spacing, radius and string/boolean variables, with modes and aliases (primitives first, then semantic variables that alias them).
 2. `figma_create_text_styles`, `figma_create_effect_styles` and `figma_create_paint_styles`; use `figma_apply_styles` to attach them to nodes.
-3. Build each component as a frame with `figma_create_frame`/`figma_set_layout`, bind its spacing, radius and fills with `figma_bind_variables`, then `figma_create_components` (with `names` and `descriptions`) to convert the frames in place.
+3. Build each component as a frame with `figma_create_frame`/`figma_set_layout`, bind its spacing, radius and fills with `figma_bind_variables`, then use `figma_create_components`. Conversion preserves position but can replace IDs. Each `components[i]` pairs the old `sourceNodeId` with the resulting `id`. Chain with `createdNodeIds[i]` in input order. In a [batch](#ordered-batch-example), use `{"from":"master","index":0}` for the first output of the conversion step named `master`. Include that step in `includeIds` for summary output.
 4. Name variants `Property=Value, Property=Value` with `figma_rename_nodes`, then `figma_combine_as_variants`, and add and link TEXT/BOOLEAN/INSTANCE_SWAP properties with `figma_component_properties`.
 
 Try the workflow on an approved scratch page first. Input checks catch many mistakes before a write, but a Figma error may leave completed edits and part of the failed step in place. Inspect the page before retrying. Automated tests simulate the Figma API.
+
+### Resize reusable overlays
+
+Check the page and look for `constraints-v1` in both `bridge.capabilities` and `plugin.capabilities` from `figma_bridge_status`. This capability covers `figma_set_constraints` and the ordered `setConstraints` action. For targeted reads, also check `design-system-v2`. If either side is stale, [identify the owner](#identify-the-bridge-owner-on-macos) and reload the affected build before editing.
+
+Use `figma_query_page_nodes` with `{"nodeIds":["4:2"]}` to inspect the overlay's `constraints` and `layoutPositioning` where supported. Substitute a verified current-page child ID. A page or section alone provides no containing frame. Groups and Boolean operations lack their own [constraints](https://developers.figma.com/docs/plugins/api/properties/nodes-constraints/). Inspect the individual layers inside them.
+
+In auto layout, an overlay must already be out of flow. If that change is intended, first call `figma_set_layout` with `{"nodeId":"4:2","layoutPositioning":"ABSOLUTE"}`. Changing [layoutPositioning](https://developers.figma.com/docs/plugins/api/properties/nodes-layoutpositioning/) can change the child's coordinates and the parent's size. Check the resulting bounds and establish the intended offsets separately. An ordinary frame with auto layout off needs no positioning change.
+
+For a focus ring that keeps its offsets from all four edges, pass exactly these three fields to `figma_set_constraints`.
+
+```json
+{"nodeId":"4:2","horizontal":"STRETCH","vertical":"STRETCH"}
+```
+
+Each axis accepts one [native value](https://developers.figma.com/docs/plugins/api/Constraints/). `MIN` pins to the left or top, `CENTER` preserves the centre offset, `MAX` pins to the right or bottom, `STRETCH` keeps both edge offsets and `SCALE` resizes proportionally. For example, use `MAX` / `MIN` for a top-right badge or `STRETCH` / `MAX` for a bottom rule.
+
+Only the native constraint pair is assigned. Coordinates, sizing, layout and clipping stay under separate control. Check `previous` and the verified `value`. A matching pair returns an empty `mutatedNodeIds` and creates no undo boundary. Re-read the same ID after an uncertain result. Test the overlay at multiple parent sizes on an approved scratch instance and check clipping and sibling spacing.
+
+### Modes, nested instances and interactive variants
+
+Check the page in `figma_bridge_status`. Both `bridge.capabilities` and `plugin.capabilities` must include `design-system-v2`. These three tools operate on current-page nodes in standalone calls. Replace the example IDs with verified IDs from the file.
+
+#### Override a mode or restore inheritance
+
+Find the collection ID and its `modes[].modeId` in `figma_list_design_system_assets` → `variables.localCollections`. Call `figma_set_variable_mode` with one node and one collection.
+
+```json
+{"nodeId":"1:2","collectionId":"VariableCollectionId:2:1","modeId":"2:3"}
+```
+
+Pass `"modeId":null` to clear the override. Omitting the field is an error. The plugin looks up the [VariableCollection object](https://github.com/figma/plugin-typings/blob/master/plugin-api.d.ts#L10764-L10798) and passes it to the native set or clear method. It never creates a mode. Compare `previous` with the returned `explicitModeId` and `resolvedModeId`. A null explicit ID allows inheritance. A null resolved ID means Figma returned no entry for this collection. If `collectionModeCount` is one, `modeNote` explains the limitation. Successfully setting Light alone leaves switching unverified.
+
+#### Expose a nested instance
+
+Call `figma_set_instance_exposure` with the ID of the nearest local main component or individual variant and the ID of the primary instance layer inside it. Frames and groups may intervene. A set ID, an outer component past a nearer component or a path through another instance fails validation.
+
+```json
+{"componentId":"3:1","instanceId":"3:5","exposed":true}
+```
+
+Use `false` to unexpose. The write verifies the **definition layer's** `isExposedInstance` flag. `exposedInstancesOf` equals the target `instanceId`. Its `exposedInstances` lists children that this layer itself exposes. A leaf can return `true` and `[]` together. [Figma defines this list on instances](https://developers.figma.com/docs/plugins/api/InstanceNode/). A component main has no such list.
+
+Verify the **consumer** separately. Query a placed instance of `componentId`, check `mainComponentId`, then follow its actual `exposedInstances[].id` values. At each level `exposureOwner` identifies the nearest enclosing component, set or instance through wrappers, or is null for a free-standing placement. Use the nested consumer's own ID and exact `propertyKeys` for overrides. No child keys are inferred on the parent.
+
+#### Connect variants
+
+Use `figma_get_component_keys` to identify sibling variants in one local set. Call `figma_add_variant_interactions` for one source and one or both triggers.
+
+```json
+{"sourceId":"4:1","connections":[
+  {"trigger":"ON_HOVER","destinationId":"4:2"},
+  {"trigger":"ON_PRESS","destinationId":"4:3"}
+]}
+```
+
+Figma's [trigger reference](https://developers.figma.com/docs/plugins/api/Trigger/) specifies that hover reverts on pointer exit and press reverts on release. No reverse edges are needed. Each [reaction](https://developers.figma.com/docs/plugins/api/Reaction/) uses one [NODE action](https://developers.figma.com/docs/plugins/api/Action/) with `navigation: "CHANGE_TO"` and `transition: null` for an instant change. The plugin preflights both triggers, preserves unrelated actions in order and sends the full list once via [setReactionsAsync](https://github.com/figma/plugin-typings/blob/master/plugin-api.d.ts#L9509-L9513).
+
+A matching trigger and destination return `added: false`. A legacy `action` alone is accepted, and a mirror must agree with the first entry of `actions`. Writes use `actions`. For one instant hover or press change, the bridge treats omitted and `false` values alike only for `preserveScrollPosition`, `resetScrollPosition`, `resetVideoPosition` and `resetInteractiveComponents`. This is a narrow comparison rule for [Figma's optional action fields](https://developers.figma.com/docs/plugins/api/Action/#node-action). The exact serialization in a given Desktop build needs a live check.
+
+Duplicate requested triggers, mismatched destinations or mirrors, true flags, extra fields, animations and extra actions on a requested trigger block the edit. The bridge checks the full ordered list after writing and before attempting recovery. It accepts no custom action payload.
+
+#### Readback and recovery
+
+For a read-only check, call `figma_query_page_nodes` with 1–10 distinct current-page `nodeIds` in the desired order. Omit filters and hierarchy. Add `collectionId` only for mode checks.
+
+```json
+{"nodeIds":["1:1","1:2"],"collectionId":"VariableCollectionId:2:1"}
+```
+
+| Pass as `nodeIds` | What to check |
+| --- | --- |
+| Overlay layer, e.g. `["4:2"]` | With `constraints-v1`, check `constraints.horizontal`, `constraints.vertical` and `layoutPositioning` where the layer exposes them. Missing fields give no evidence of a default. |
+| Set and source variant, e.g. `["4:0","4:1"]` | `variantCount` and the first 10 `variants` give sibling IDs and names. For more, use `figma_get_component_keys`. Check `componentSetId`, total `reactionCount`, hover/press `interactionCount` and the first 10 `interactions`. |
+| Placed card, then each returned child | Compare `mainComponentId` and `exposureOwner`. Check `exposedInstanceCount` against the first 10 exposed IDs and names. `propertyKeys` includes up to 20 own keys of at most 300 characters. Check `propertyCount` for omissions. |
+
+For a lost interaction reply, read the source first. Inspect `trigger`, `destinationId`, `actionForm`, `actionCount` and any serialized `flags`. A null destination with `issue`, a `duplicate` or a different destination needs inspection in Figma. Leave existing edges intact. If hover landed and press is absent, request only press. The query omits unrelated action payloads and instance property values.
+
+An empty `mutatedNodeIds` means the requested state already matched. Each edit verifies native readback. If a setter fails, the plugin attempts to restore the previous value only while it can still identify its exact write. An unknown outcome, lost reply or `undoWarning` warrants inspecting the original page and target IDs before retrying. Another edit may have landed in the meantime.
+
+#### Desktop retest on a scratch page
+
+These checks are pending. Use an approved scratch file or page. Offline tests use synthetic data.
+
+**Modes.** Pick a fresh collection name and call `figma_create_variables` once.
+
+```json
+{"collectionName":"Scratch modes","modes":["Light","Dark"],"variables":[
+  {"name":"Swatch","type":"COLOR","values":{"Light":"#FFFFFF","Dark":"#111111"}}
+]}
+```
+
+Confirm two distinct mode IDs in `variables.localCollections` and distinct `valuesByMode` in `figma_list_page_tokens`. [Figma limits modes by plan](https://help.figma.com/hc/en-us/articles/15343816063383-Modes-for-variables). If Figma explicitly limits the file to one mode, record **blocked by plan** and repeat in an eligible scratch file. One existing mode alone says nothing about entitlement. If setup fails, record the error and inspect what exists. With two valid modes, report setter, binding or readback errors separately.
+
+Create a parent frame with a visible, opaque, solid-filled child rectangle. Call `figma_bind_variables` with `{"bindings":[{"nodeId":"<child>","field":"fills","paintIndex":0,"variableId":"<Swatch ID>"}]}`. Confirm the binding. Use `figma_set_variable_mode` with the actual IDs, then query both IDs with `collectionId` and inspect the fill after each step. Pairs below are explicit / resolved.
+
+| Set or clear | Parent | Child | Visible fill |
+| --- | --- | --- | --- |
+| Parent Light, child `null` | Light / Light | null / Light | White |
+| Parent Dark | Dark / Dark | null / Dark | Near black |
+| Child Light | Dark / Dark | Light / Light | White |
+| Child `null` | Dark / Dark | null / Dark | Near black |
+
+**Two levels of exposure.** Link TEXT and BOOLEAN properties on a Label main. Put a Label instance in the Row main and a Row instance in the Card main. Expose Label in Row, then Row in Card, using each definition's IDs. Place two linked Cards. Query Card A → its Row → its Label. Check the IDs and main links at both hops. Use `figma_set_instance_properties` on A's nested Label with its exact keys. Verify changed text and visibility, native controls and unchanged Card B and mains. Unexpose Row in Card, then recheck the placed Cards and the independent Label flag in Row.
+
+**Interactions.** Read a default variant, add hover and press to distinct siblings and read again. After a confirmed match repeat once. Expect `added:false`, no mutated IDs and an unchanged count. In Present, check exit from hover, release from press and release while still hovering on a placed instance. Record the actual restored states.
 
 ### Imported artwork and searchable components
 
@@ -63,18 +182,22 @@ An in-place conversion or newly combined set may remain after a later failure. C
 
 The following tools expose specific Figma operations.
 
-- `figma_run_batch` — make one round trip for up to 12 ordered native mutations on a verified page and connection. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
+- `figma_run_batch` — make one round trip on a verified page and connection. When both the bridge owner and plugin advertise `ordered-batch-v3`, a batch can contain up to 24 ordered steps and 48 direct node writes. Otherwise, the limits are 12 steps and 32 direct node writes. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. With `constraints-v1` on both sides, add [`setConstraints`](#constrain-an-overlay-in-a-batch). Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
 
 - `figma_create_variables` — create or update up to 200 local COLOR, FLOAT, STRING or BOOLEAN variables in one collection per call. Get exact collection and mode names from `figma_list_design_system_assets` → `variables.localCollections`. Match `variables.local[].collectionId` and check values by mode ID with `figma_list_page_tokens`. Matching the collection name, variable name and type keeps the ID. Supply just the mode values or same-type aliases you intend to change. Other modes retain their values. Aliases accept local IDs or names, including forward references within this variable list. A typo in a collection, variable or declared mode name can create a new entry.
 - `figma_bind_variables` — bind variables to numeric, boolean, text and paint properties (`fills`/`strokes` take COLOR variables). Validate first; inspect affected fields after a write failure.
+- `figma_set_variable_mode` — [set or clear an explicit mode](#override-a-mode-or-restore-inheritance) and read the resolved mode.
 - `figma_create_text_styles` / `figma_create_effect_styles` / `figma_create_paint_styles` — create or update named local styles in batches, matched by name. Text styles load their fonts first; paint styles can bind a colour variable.
 - `figma_apply_styles` — apply local text, effect, fill and stroke styles to one node by ID. Mixed style IDs require range-aware editing. Restoring an ID alone may leave changes to local formatting after a failure.
 - `figma_create_components` — convert frames or groups (including imported SVG frames) in place, with optional `names`, `descriptions` and `descriptionMarkdowns`. Targets must be outside instances, components and sets. Avoid including both a container and its descendant.
 - `figma_set_description` — set the searchable description on components, component sets, styles or variables by ID, up to 100.
 - `figma_combine_as_variants` — combine sibling components named `Property=Value, ...` into a component set, validating the properties and optionally laying the variants out in a padded white grid.
 - `figma_component_properties` — add or edit TEXT, BOOLEAN and INSTANCE_SWAP properties and link them to layers using the keys Figma returns. Existing VARIANT definitions support renaming only.
+- `figma_set_instance_exposure` — [expose or unexpose a nested instance](#expose-a-nested-instance) on its containing main or variant.
+- `figma_add_variant_interactions` — [add hover or press connections](#connect-variants) between siblings in one component set.
 - `figma_create_page` — create a page, optionally switching to it.
 - `figma_set_layout` — change only the supplied auto-layout fields (direction, axis sizing and alignment, spacing, wrap, padding, strokes) and child layout fields (sizing, positioning, grow, align). `figma_set_auto_layout` still works for the simple case.
+- `figma_set_constraints` — [set both resize constraints](#resize-reusable-overlays) on a supported child by exact `nodeId`. Requires `horizontal` and `vertical`.
 - `figma_create_component_instance` — also accepts a variant's component ID, or a component set ID with `variantProperties` such as `{size: "md", state: "default"}` (unspecified properties keep the default variant); returns `instanceId` and the instance's own exposed `componentProperties`. `figma_list_design_system_assets` reads a variant's definitions from its component set.
 - `figma_set_instance_properties` — set variant properties and exposed TEXT, BOOLEAN and INSTANCE_SWAP properties on up to 100 instances, so composites can override labels, toggles and swaps.
 - `figma_unbind_variables` — remove bindings using the same fields as `figma_bind_variables`. Check the resolved value after editing. Mixed text bindings require range-aware editing.
@@ -91,7 +214,7 @@ The following tools expose specific Figma operations.
 - `figma_import_svg` — place a validated SVG string as editable vectors.
 - `figma_list_fonts` — discover installed typefaces and style names.
 - `figma_list_pages` / `figma_navigate_to_page` — inspect and switch the active page.
-- `figma_query_page_nodes` — inspect node IDs, bounds, ancestry, child counts, and concise visual metadata.
+- `figma_query_page_nodes` — inspect node IDs, bounds, ancestry, child counts and visual metadata. Pass exact `nodeIds` for [compact design-system readback](#readback-and-recovery).
 - `figma_inspect_canvas_layout` — list native sections and the occupied canvas envelope, or collision-check an existing/proposed placement against visible siblings.
 - `figma_screenshot` — return a PNG for a selected node or the visible page.
 - `figma_move_resize_reparent`, `figma_set_selection`, `figma_duplicate_node` — controlled structural editing.
@@ -156,9 +279,23 @@ Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds
 }
 ```
 
-The server checks action shapes, supported references and limits before dispatch (12 steps, 32 direct node writes, 64 KiB of step metadata including paths). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
+The server checks action shapes, supported references and limits before dispatch (24 steps, 48 direct node writes, 64 KiB of step metadata including paths). Each handler checks actual canvas state when its turn arrives. Specify an explicit layout target and an `expectedName` for every rename. Use `variantProperties` for variants. In `componentProperties`, use exact exposed keys and literal component IDs on the confirmed page for instance swaps. Library imports by key require a separate call.
 
 The first failure stops the batch. Read `completed`, `failed` and `unattempted`. Inspect `createdNodeIds`, `mutatedNodeIds` and `uncertainNodeIds` on the failed step. An `undoWarning` means Figma could not confirm the undo boundary. Completed edits remain. A timeout, disconnect or inconsistent reply after dispatch leaves the outcome unknown. Recheck the same page and retry only work confirmed missing.
+
+### Constrain an overlay in a batch
+
+With `ordered-batch-v1` and `constraints-v1` on both sides, these steps target the layer created by `ring` inside a verified auto-layout component. Use them only when taking the overlay out of flow is intended. Verify the resulting offsets separately.
+
+```json
+[
+  {"id":"ring","action":"createFrame","input":{"parentId":"4:1","name":"Focus ring","width":128,"height":48,"noFill":true,"strokeColor":"#3161FF","strokeWeight":2}},
+  {"id":"position","action":"setLayout","input":{"nodeId":{"from":"ring"},"layoutPositioning":"ABSOLUTE"}},
+  {"id":"pin","action":"setConstraints","input":{"nodeId":{"from":"ring","index":0},"horizontal":"STRETCH","vertical":"STRETCH"}}
+]
+```
+
+`setConstraints` accepts a literal ID or a reference to a created layer, counts as one direct write and creates no referenceable output. The full step result includes the resolved `nodeId`, `previous`, `value` and `mutatedNodeIds`. In summary mode retain the creation step's IDs for verification. A rejected step stops the batch and leaves earlier completed edits in place.
 
 ### Import and convert an asset group
 
@@ -186,7 +323,7 @@ Check that the MCP tool schema, bridge owner and connected plugin support the ne
 
 Use absolute paths to trusted SVGs. The MCP reads and screens the whole group before dispatch. Screening is best effort. Only the markup and placement fields reach Figma. The optional shared `parentId` goes beside `files` and must resolve to an ordinary frame outside components and instances. Omit it for the current page. Auto Layout controls positioning in a layout parent.
 
-One group of up to 100 SVGs (2 MiB each, 24 MiB total) and one conversion of that group have separate limits from the 32 direct writes. Both count toward 12 steps. `allFrom` consumes an entire earlier, unmodified import once. Names and descriptions follow file order. Refer to the resulting components with `{"from":"masters","index":1}`. Conversion can retire the original frame IDs. For example, combine two suitably named components as variants and place a linked instance using its set.
+One group of up to 100 SVGs (2 MiB each, 24 MiB total) and one conversion of that group have separate limits from the 48 direct writes. Both count toward 24 steps. Broadening past 12 steps or 32 direct writes requires ordered-batch-v3 on the bridge owner and Figma plugin. Individual direct actions still allow up to 12 targets. `allFrom` consumes an entire earlier, unmodified import once. Names and descriptions follow file order. Refer to the resulting components with `{"from":"masters","index":1}`. Conversion can retire the original frame IDs. For example, combine two suitably named components as variants and place a linked instance using its set.
 
 ### Update linked instances
 

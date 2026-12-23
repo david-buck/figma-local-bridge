@@ -69,7 +69,8 @@ export function resetDocument(host) {
   return host;
 }
 
-export async function openHost({ bundle = serverPath, owner = bundle, plugin = pluginPath, proxy = false, legacy = false } = {}) {
+export async function openHost({ bundle = serverPath, owner = bundle, plugin = pluginPath, proxy = false, legacy = false,
+  withoutLargeBatch = false, withoutConstraints = false } = {}) {
   const socket = createServer();
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
   const port = socket.address().port;
@@ -104,12 +105,15 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
     assert.equal(initial.connected, false);
     let ready;
     const connected = new Promise((resolve) => { ready = resolve; });
+    const omitted = new Set(legacy ? ["ordered-batch-v2", "design-system-v2", "ordered-batch-v3", "constraints-v1"] : []);
+    if (withoutLargeBatch) omitted.add("ordered-batch-v3");
+    if (withoutConstraints) omitted.add("constraints-v1");
     const localFetch = async (url, options = {}) => {
       const { origin, pathname, search } = new URL(url);
       assert.equal(origin, "http://localhost:3846");
-      if (legacy && options.body) {
+      if (omitted.size && options.body) {
         const body = JSON.parse(options.body);
-        if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => cap !== "ordered-batch-v2");
+        if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => !omitted.has(cap));
         options.body = JSON.stringify(body);
       }
       if (pathname === "/v1/result" && host.alterReply) {
@@ -127,7 +131,7 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
     };
     context = vm.createContext({ figma: host.figma, __html__: "", fetch: localFetch, setInterval, clearInterval, setTimeout });
     vm.runInContext(await readFile(plugin, "utf8"), context);
-    await host.figma.ui.onmessage({ type: "start" });
+    await host.figma.ui.onmessage({ type: "start", panelChannel: "0".repeat(32) });
     assert.ok(await connected);
     const { client } = proxy ? await connect(bundle) : primary;
     const current = await status(client);

@@ -1,9 +1,9 @@
-figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });
-
 let bridgeGeneration = 0;
+let panelChannel;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.1.0";
+const pluginVersion = "1.1.6";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions", "setConstraints"]);
 const mutatingCommands = new Set([
   "moveResizeReparent", "renameNodes", "updateText", "setTextCase", "deleteNode", "duplicateNode",
   "createSection", "createFrame", "createText", "createRectangle", "createEllipse",
@@ -13,14 +13,33 @@ const mutatingCommands = new Set([
   "createComponentInstance", "applyDesignStyle",
   "createVariables", "bindVariables", "createTextStyles", "createEffectStyles", "createPaintStyles", "applyStyles",
   "createComponents", "combineAsVariants", "componentProperties", "createPage", "setLayout", "setDescription", "importSvgFiles",
-  "setInstanceProperties", "unbindVariables", "runBatch",
+  "setInstanceProperties", "unbindVariables", "runBatch", ...designEdits,
 ]);
 
-function bridgeStatus(message, kind = "") {
-  figma.ui.postMessage({ type: "bridge-status", message, kind });
+function postPanelMessage(message) {
+  if (panelChannel) figma.ui.postMessage({ ...message, panelChannel });
+}
+
+function bridgeStatus(kind) {
+  postPanelMessage({ type: "bridge-status", kind, pluginVersion });
+}
+
+// The file name is only for this panel. Some plugin contexts deny access
+// to the document name, even though the current page is readable.
+let lastFileName, lastPageName;
+function updatePanelContext() {
+  let fileName;
+  try { fileName = figma.root?.name?.trim(); } catch (_) {}
+  const pageName = figma.currentPage.name;
+  if (fileName === lastFileName && pageName === lastPageName) return;
+  lastFileName = fileName;
+  lastPageName = pageName;
+  postPanelMessage({ type: "bridge-context", fileName, pageName });
 }
 
 function commandLabel(name) {
+  if (name === "moveResizeReparent") return "Adjust layer";
+  if (name === "prepareReviewData") return "Prepare review";
   const words = name
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .toLowerCase()
@@ -29,23 +48,100 @@ function commandLabel(name) {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+const readCommands = new Set([
+  "getSelection", "listPages", "navigateToPage", "queryPageNodes", "inspectCanvasLayout", "listArtboards",
+  "readFrameContent", "readCopy", "readSpreadContent", "prepareReviewData", "auditTextOverflow",
+  "exportFramePng", "screenshot", "setSelection", "readText", "listPageTokens", "listDesignSystemAssets",
+  "listFonts", "getComponentKeys",
+]);
+
 function activityForCommand(name) {
   const mutating = mutatingCommands.has(name);
+  if (!mutating && !readCommands.has(name)) return { label: "Bridge command", mutating };
   return { name, label: commandLabel(name), mutating };
 }
 
-function bridgeActivity(command, phase, ok, error) {
-  figma.ui.postMessage({
-    type: "bridge-activity",
-    phase,
-    ...activityForCommand(command.name),
-    ...(ok === undefined ? {} : { ok }),
-    ...(error ? { error: errorMessage(error) } : {}),
-  });
+// Summarise the returned result, never the requested inputs. Keep node names,
+// copy, paths, error details and image data out of the activity channel.
+function actionSummary({ name, label }, ok, result) {
+  const fallback = `${ok ? "Done" : "Failed"} · ${label}`;
+  const count = (verb, value, noun, plural = noun + "s") => {
+    const n = Array.isArray(value) ? value.length : value;
+    return Number.isSafeInteger(n) && n >= 0 ? `${verb} ${n} ${n === 1 ? noun : plural}` : fallback;
+  };
+  if (!result || typeof result !== "object") return fallback;
+  if (!ok) {
+    if (name === "runBatch") return count("Batch failed after", result.completed, "step");
+    if (result.partial) return count("Style failed after", result.completedNodeIds, "layer");
+    return fallback;
+  }
+  if (result.verificationComplete === false) return `${label} · Checks incomplete`;
+  if (result.undoWarning) return `${label} · Check undo`;
+  if (result.warning) return `${label} · Warning`;
+  switch (name) {
+    case "getSelection": return count("Read", result.selection, "selected layer");
+    case "setSelection": return count("Selected", result.selection, "layer");
+    case "listPages": return count("Listed", result, "page");
+    case "listArtboards": return count("Listed", result.count, "artboard");
+    case "queryPageNodes": return count("Read", result.count ?? result.nodes, "layer");
+    case "listFonts": return count("Listed", result, "font family", "font families");
+    case "listDesignSystemAssets": return count("Scanned", result.scan?.nodeCount, "layer");
+    case "getComponentKeys": return count("Looked up", result.count, "component");
+    case "readFrameContent": return count("Read", result.textCount, "text layer");
+    case "readCopy":
+    case "readSpreadContent": return count("Read copy from", result.frameCount, "frame");
+    case "prepareReviewData": return count("Prepared review for", result.content?.frameCount ?? (result.content?.frame ? 1 : undefined), "frame");
+    case "auditTextOverflow": return count("Text audit found", result.warningCount, "warning");
+    case "renameNodes": return count("Renamed", result.renamedCount, "layer");
+    case "updateText":
+    case "applyCopyUpdates": return count("Updated", result.mutatedNodeIds, "text layer");
+    case "archiveNodes": return count("Archived", result.archive?.archivedNodeIds, "layer");
+    case "composeFrame": return count("Composed frame with", result.elements, "element");
+    case "applyDesignStyle":
+    case "copyStyleFromNode": return count("Styled", result.mutatedNodeIds, "layer");
+    case "createColorTokens": return count("Set", result.colors, "color token");
+    case "createVariables": return count("Set", result.variables, "variable");
+    case "createTextStyles": return count("Set", result.styles, "text style");
+    case "createEffectStyles": return count("Set", result.styles, "effect style");
+    case "createPaintStyles": return count("Set", result.styles, "paint style");
+    case "bindVariables": return count("Bound", result.boundCount, "field");
+    case "unbindVariables": return count("Unbound", result.unboundCount, "field");
+    case "importSvgFiles": return count("Imported", result.importedCount, "SVG file");
+    case "createComponents": return count("Created", result.createdNodeIds, "component");
+    case "combineAsVariants": return count("Combined", result.variants, "variant");
+    case "setInstanceProperties": return count("Updated", result.updatedCount, "instance");
+    case "setDescription": return count("Set", result.updatedCount, "description");
+    case "runBatch": return count("Completed", result.completed, "batch step");
+    case "setConstraints": return result.mutatedNodeIds?.length === 0 ? "Constraints unchanged" : "Set constraints";
+    case "setVariableMode":
+      if (result.mutatedNodeIds?.length === 0) return "Variable mode unchanged";
+      if (result.explicitModeId === undefined) return fallback;
+      return result.explicitModeId === null ? "Cleared variable mode" : "Set variable mode";
+    case "setInstanceExposure":
+      if (result.mutatedNodeIds?.length === 0) return "Instance exposure unchanged";
+      if (typeof result.isExposedInstance !== "boolean") return fallback;
+      return result.isExposedInstance ? "Exposed nested instance" : "Removed instance exposure";
+    case "addVariantInteractions":
+      if (!Array.isArray(result.connections)) return fallback;
+      return count("Added", result.connections.filter((item) => item?.added === true), "variant interaction");
+    default: return fallback;
+  }
+}
+
+function bridgeActivity(command, phase, { startedAt, ok, result } = {}) {
+  const activity = activityForCommand(command.name);
+  const message = { type: "bridge-activity", phase, ...activity };
+  if (phase === "finish") {
+    message.ok = ok;
+    message.elapsedMs = Date.now() - startedAt;
+    message.warning = Boolean(result?.undoWarning || result?.warning || result?.verificationComplete === false);
+    message.summary = actionSummary(activity, ok, result);
+  }
+  postPanelMessage(message);
 }
 
 function bridgeProgress(command, progress) {
-  figma.ui.postMessage({ type: "bridge-activity", phase: "progress", ...activityForCommand(command.name), progress });
+  postPanelMessage({ type: "bridge-activity", phase: "progress", ...activityForCommand(command.name), progress: { percent: progress.percent } });
 }
 
 function errorMessage(error) {
@@ -72,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "ordered-batch-v1", "ordered-batch-v2"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -146,32 +242,39 @@ async function executeWithHeartbeat(sessionId, command) {
 
 function commitCommandUndo(name, result) {
   if (!mutatingCommands.has(name)) return;
+  if (designEdits.has(name) && !result.mutatedNodeIds.length) return;
+  if (name === "runBatch" && !result.failed?.mayHaveChangedCanvas &&
+      result.completed.every((step) => !step.createdNodeIds.length && !step.mutatedNodeIds.length)) return;
   try {
     figma.commitUndo();
   } catch (error) {
-    if (name !== "runBatch") throw error;
+    if (name !== "runBatch" && name !== "createComponents" && !designEdits.has(name)) throw error;
     // The native actions have already run. Preserve their IDs and original status.
-    result.undoWarning = `Figma could not confirm the undo boundary: ${errorMessage(error)}. Inspect page ${result.pageId} before repeating any edits.`;
+    const message = errorMessage(error);
+    result.undoWarning = `Figma could not confirm the undo boundary: ${name === "runBatch" ? message : message.slice(0, 500)}. Inspect page ${result.pageId} before repeating any edits.`;
   }
 }
 
 async function startBridge() {
   const generation = ++bridgeGeneration;
+  bridgeStatus("connecting");
+  updatePanelContext();
   while (generation === bridgeGeneration) {
     try {
       const sessionId = `figma-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      bridgeStatus("Connecting…");
       await bridgeRequest("/v1/connect", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ sessionId, clientId: bridgeClientId, info: bridgeContext() }),
       });
-      figma.ui.postMessage({ type: "bridge-session", sessionId, clientId: bridgeClientId, bridgeUrl });
-      bridgeStatus(`Connected to local MCP bridge on “${figma.currentPage.name}”. Keep this plugin open.`, "connected");
+      postPanelMessage({ type: "bridge-session", sessionId, clientId: bridgeClientId, bridgeUrl });
+      bridgeStatus("connected");
       while (generation === bridgeGeneration) {
+        updatePanelContext();
         const message = await bridgeRequest(`/v1/poll${pollQuery(sessionId)}`);
         if (!message?.command || generation !== bridgeGeneration) continue;
         let result;
+        const startedAt = Date.now();
         bridgeActivity(message.command, "start");
         try {
           result = await executeWithHeartbeat(sessionId, message.command);
@@ -183,7 +286,7 @@ async function startBridge() {
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ sessionId, id: message.command.id, ok: false, error: errorMessage(error), info: bridgeContext() }),
           });
-          bridgeActivity(message.command, "finish", false, error);
+          bridgeActivity(message.command, "finish", { startedAt, ok: false });
           continue;
         }
         await bridgeRequest("/v1/result", {
@@ -191,15 +294,16 @@ async function startBridge() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ sessionId, id: message.command.id, ok: true, result, info: bridgeContext() }),
         });
-        bridgeActivity(message.command, "finish", result?.ok !== false, result?.failed?.error);
+        bridgeActivity(message.command, "finish", { startedAt, ok: result?.ok !== false, result });
       }
     } catch (error) {
       if (generation !== bridgeGeneration) return;
       if (isReplacementError(error)) {
-        bridgeStatus("Disconnected because another Figma file took over this bridge. Reload this plugin to reconnect here.", "waiting");
+        bridgeStatus("replaced");
         return;
       }
-      bridgeStatus(`Waiting for Codex bridge… (${errorMessage(error)})`, "waiting");
+      bridgeStatus("waiting");
+      updatePanelContext();
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
   }
@@ -1038,10 +1142,12 @@ function compatibleAutoLayoutNode(node) {
   return node && ["FRAME", "COMPONENT", "INSTANCE", "COMPONENT_SET"].includes(node.type) ? node : null;
 }
 
+const conversionHint = 'Conversion can replace IDs. After figma_create_components use createdNodeIds in input order. In a batch, reference the createComponents step, e.g. {"from":"convert","index":0}.';
+
 function pageNode(nodeId) {
   if (!nodeId) return figma.currentPage;
   const node = figma.currentPage.findOne((candidate) => candidate.id === nodeId);
-  if (!node) throw new Error("The target node was not found on the current page.");
+  if (!node) throw new Error(`Node ${nodeId} was not found on the current page. ${conversionHint}`);
   return node;
 }
 
@@ -1550,7 +1656,7 @@ async function createComponentInstance(input, checkContext) {
         component = source;
       }
     } else {
-      throw new Error(`Component ${input.componentId} was not found in the current file.`);
+      throw new Error(`Component ${input.componentId} was not found in the current file. ${conversionHint}`);
     }
   } else {
     component = await figma.importComponentByKeyAsync(input.componentKey);
@@ -1794,7 +1900,7 @@ function renameNodes(input) {
 
 function autoLayoutNode(nodeId) {
   if (nodeId) {
-    return compatibleAutoLayoutNode(figma.currentPage.findOne((node) => node.id === nodeId));
+    return compatibleAutoLayoutNode(pageNode(nodeId));
   }
   if (figma.currentPage.selection.length !== 1) {
     throw new Error("Select exactly one frame, component, component set, or instance—or provide its node ID.");
@@ -2326,7 +2432,7 @@ async function applyStyles(input) {
   }
 }
 
-// ---- Components ------------------------------------------------------------
+// ---- Current-page design-system edits --------------------------------------
 
 function belongsToCurrentPage(node) {
   for (let parent = node?.parent; parent; parent = parent.parent) {
@@ -2334,6 +2440,391 @@ function belongsToCurrentPage(node) {
   }
   return false;
 }
+
+function designId(value, limit = 200) {
+  return typeof value === "string" && value.length > 0 && value.length <= limit && value.trim() === value;
+}
+
+function requireDesignFields(input, fields) {
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).length !== fields.length || fields.some((field) => !Object.prototype.hasOwnProperty.call(input, field))) {
+    throw new Error("Expected exactly these fields: " + fields.join(", ") + ".");
+  }
+}
+
+function checkDesignNode(node, id, pageId) {
+  if (figma.currentPage.id !== pageId || !node || node.removed || node.id !== id ||
+      node.type === "PAGE" || node.type === "DOCUMENT" || !belongsToCurrentPage(node)) {
+    throw new Error(`Node ${id} is unavailable on the original page ${pageId}.` + (!node || node.removed ? " " + conversionHint : ""));
+  }
+}
+
+// Compare every field and preserve array order. Reaction-specific defaults
+// are handled separately, never in this general comparison.
+function sameDesignValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameDesignValue(a[key], b[key]));
+}
+
+// Each edit owns one native value. A setter may mutate and then reject.
+// Compare the entire value by the same rules for no-op, verification and recovery.
+async function applyDesignEdit(pageId, id, previous, next, read, write, report, equal = sameDesignValue) {
+  const changed = !equal(previous, next);
+  try {
+    if (changed) {
+      const pending = write(next);
+      if (pending) await pending;
+    }
+    const actual = read();
+    if (!equal(actual, next)) throw new Error("Figma readback did not match the requested change.");
+    return { pageId, mutatedNodeIds: changed ? [id] : [], ...report(actual) };
+  } catch (error) {
+    let restored = false;
+    if (changed) {
+      try {
+        if (equal(read(), next)) await write(previous);
+      } catch (_) { /* Check the result even if the restoring setter rejected. */ }
+      try { restored = equal(read(), previous); } catch (_) {}
+    }
+    const status = !changed ? "No write was attempted." : restored ? "Previous value verified." : "Outcome is unknown.";
+    const failure = new Error(`${errorMessage(error).slice(0, 500)} ${status} Inspect node ${id} on page ${pageId} before retrying.`);
+    if (changed && !restored) failure.uncertainNodeIds = [id];
+    throw failure;
+  }
+}
+
+const constraintTypes = ["MIN", "CENTER", "MAX", "STRETCH", "SCALE"];
+
+function validConstraintAxes(value) {
+  return constraintTypes.includes(value?.horizontal) && constraintTypes.includes(value?.vertical);
+}
+
+function validateConstraintsInput(input, allowReference = false) {
+  requireDesignFields(input, ["nodeId", "horizontal", "vertical"]);
+  const ref = allowReference && input.nodeId && typeof input.nodeId === "object" && !Array.isArray(input.nodeId);
+  if (!ref && !designId(input.nodeId)) throw new Error("A valid explicit nodeId is required for constraints.");
+  if (!validConstraintAxes(input)) throw new Error("Invalid constraints. Use MIN, CENTER, MAX, STRETCH or SCALE on both axes.");
+}
+
+function constraintSnapshot(node) {
+  const value = node.constraints;
+  if (!validConstraintAxes(value) || Object.keys(value).some((key) => key !== "horizontal" && key !== "vertical")) {
+    throw new Error(`Node ${node.id} (${node.type}) does not support a valid native constraints pair.`);
+  }
+  // Figma exposes read-only axes. Keep a snapshot and assign the pair as a whole.
+  return { horizontal: value.horizontal, vertical: value.vertical };
+}
+
+async function setConstraints(input, checkContext) {
+  validateConstraintsInput(input);
+  const { nodeId, horizontal, vertical } = input;
+  const pageId = figma.currentPage.id;
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (checkContext) await checkContext();
+  const read = () => {
+    checkDesignNode(node, nodeId, pageId);
+    // Groups and Boolean operations pass their containing frame through to children.
+    let container = node.parent;
+    while (container?.type === "GROUP" || container?.type === "BOOLEAN_OPERATION") container = container.parent;
+    if (!["FRAME", "COMPONENT", "COMPONENT_SET", "INSTANCE", "SLOT", "SLIDE"].includes(container?.type)) {
+      throw new Error(`Node ${nodeId} needs a containing frame. Top-level layers do not support resize constraints.`);
+    }
+    if (!("constraints" in node) || node.type === "GROUP" || node.type === "BOOLEAN_OPERATION") {
+      throw new Error(`Node ${nodeId} (${node.type}) does not support native constraints.`);
+    }
+    if (parentAutoLayout(node) && node.layoutPositioning !== "ABSOLUTE") {
+      throw new Error(`Node ${nodeId} is in auto-layout flow. To take it out of flow, explicitly use figma_set_layout with layoutPositioning "ABSOLUTE" first.`);
+    }
+    return constraintSnapshot(node);
+  };
+  const previous = read();
+  return applyDesignEdit(pageId, nodeId, previous, { horizontal, vertical }, read,
+    (value) => { node.constraints = { ...value }; }, (value) => ({ nodeId, previous, value }));
+}
+
+async function modeCollection(collectionId) {
+  if (!designId(collectionId, 300) || typeof figma.variables?.getVariableCollectionByIdAsync !== "function") {
+    throw new Error("A valid variable collection ID and collection lookup API are required.");
+  }
+  const collection = await figma.variables.getVariableCollectionByIdAsync(collectionId);
+  if (collection?.id !== collectionId || !Array.isArray(collection.modes)) throw new Error(`Variable collection ${collectionId} was not found.`);
+  return collection;
+}
+
+function modeForCollection(modes, collectionId) {
+  if (!modes || typeof modes !== "object" || Array.isArray(modes)) throw new Error("Variable mode readback is unavailable.");
+  if (!Object.prototype.hasOwnProperty.call(modes, collectionId)) return null;
+  const value = modes[collectionId];
+  if (!designId(value, 300)) throw new Error("Invalid variable mode readback.");
+  return value;
+}
+
+function modeState(node, collectionId) {
+  const explicitModeId = modeForCollection(node.explicitVariableModes, collectionId);
+  const resolvedModeId = modeForCollection(node.resolvedVariableModes, collectionId);
+  if (explicitModeId !== null && resolvedModeId !== explicitModeId) throw new Error("Explicit and resolved mode readback disagree.");
+  return { explicitModeId, resolvedModeId };
+}
+
+async function setVariableMode(input) {
+  requireDesignFields(input, ["nodeId", "collectionId", "modeId"]);
+  const { nodeId, collectionId, modeId } = input;
+  if (!designId(nodeId) || (modeId !== null && !designId(modeId, 300))) throw new Error("Supply nodeId and a modeId or null to clear.");
+  const pageId = figma.currentPage.id;
+  const [node, collection] = await Promise.all([figma.getNodeByIdAsync(nodeId), modeCollection(collectionId)]);
+  checkDesignNode(node, nodeId, pageId);
+  if (typeof node.setExplicitVariableModeForCollection !== "function" || typeof node.clearExplicitVariableModeForCollection !== "function") {
+    throw new Error(`Node ${nodeId} does not support explicit variable modes.`);
+  }
+  const previous = modeState(node, collectionId);
+  for (const id of [modeId, previous.explicitModeId]) {
+    if (id !== null && !collection.modes.some((mode) => mode.modeId === id)) {
+      throw new Error(`Mode ${id} does not belong to collection ${collectionId}. Check available mode IDs in figma_list_design_system_assets.`);
+    }
+  }
+  const read = () => {
+    checkDesignNode(node, nodeId, pageId);
+    return modeForCollection(node.explicitVariableModes, collectionId);
+  };
+  const write = (value) => value === null ? node.clearExplicitVariableModeForCollection(collection)
+    : node.setExplicitVariableModeForCollection(collection, value);
+  return applyDesignEdit(pageId, nodeId, previous.explicitModeId, modeId, read, write,
+    () => ({ nodeId, collectionId, collectionModeCount: collection.modes.length, previous, ...modeState(node, collectionId) }));
+}
+
+function exposureOwner(instance) {
+  for (let owner = instance.parent; owner && owner.type !== "PAGE"; owner = owner.parent) {
+    if (["COMPONENT", "COMPONENT_SET", "INSTANCE"].includes(owner.type)) return owner;
+  }
+  return null;
+}
+
+function exposureState(instance, isExposedInstance = instance.isExposedInstance) {
+  // exposedInstances belongs to InstanceNode. Never infer a consumer's
+  // exposed children from the definition or flatten keys onto its parent.
+  const instances = instance.exposedInstances;
+  if (!Array.isArray(instances) || typeof isExposedInstance !== "boolean") throw new Error("Instance exposure readback is unavailable.");
+  return {
+    isExposedInstance, exposedInstanceCount: instances.length,
+    exposedInstances: instances.slice(0, 10).map((child) => {
+      if (!designId(child.id)) throw new Error("Invalid exposed instance ID.");
+      return { id: child.id, name: child.name.slice(0, 120) };
+    }),
+  };
+}
+
+function checkLocalComponent(component) {
+  if (component?.type !== "COMPONENT" || component.remote || component.removed || propertyOwner(component).remote ||
+      hasInstanceAncestor(component)) throw new Error("Expected an editable local main component or variant outside instances.");
+}
+
+async function setInstanceExposure(input) {
+  requireDesignFields(input, ["componentId", "instanceId", "exposed"]);
+  const { componentId, instanceId, exposed } = input;
+  if (!designId(componentId) || !designId(instanceId) || componentId === instanceId || typeof exposed !== "boolean") {
+    throw new Error("Supply distinct componentId and instanceId and a boolean exposed value.");
+  }
+  const pageId = figma.currentPage.id;
+  const instance = await figma.getNodeByIdAsync(instanceId);
+  const read = () => {
+    checkDesignNode(instance, instanceId, pageId);
+    if (instance.type !== "INSTANCE") throw new Error(`${instanceId} must be an INSTANCE.`);
+    const owner = exposureOwner(instance);
+    if (owner?.type === "INSTANCE") throw new Error("Cannot expose through another instance. Edit its main component first.");
+    if (owner?.id !== componentId) {
+      const hint = owner?.type === "COMPONENT" ? ` Inspect component ${owner.id}. Conversion can replace frame IDs.` : "";
+      throw new Error(`${componentId} is not the nearest containing component of ${instanceId}.${hint}`);
+    }
+    checkLocalComponent(owner);
+    const value = instance.isExposedInstance;
+    if (typeof value !== "boolean") throw new Error("This instance does not support exposure.");
+    return value;
+  };
+  const previous = read();
+  if (!Array.isArray(instance.exposedInstances)) throw new Error("Instance exposure readback is unavailable.");
+  return applyDesignEdit(pageId, instanceId, previous, exposed, read, (value) => { instance.isExposedInstance = value; },
+    (actual) => ({ componentId, instanceId, previous, exposedInstancesOf: instanceId, ...exposureState(instance, actual) }));
+}
+
+const variantTriggers = ["ON_HOVER", "ON_PRESS"];
+
+function variantReaction(trigger, destinationId) {
+  return { trigger: { type: trigger }, actions: [{ type: "NODE", navigation: "CHANGE_TO", destinationId, transition: null }] };
+}
+
+// Desktop may materialise optional booleans. Compare only the known off
+// values on a single instant variant change. Never strip fields from a write.
+const variantFlags = ["preserveScrollPosition", "resetScrollPosition", "resetVideoPosition", "resetInteractiveComponents"];
+
+function comparableReaction(record) {
+  const action = record.actions[0];
+  if (!variantTriggers.includes(record.trigger.type) || record.actions.length !== 1 ||
+      action.type !== "NODE" || action.navigation !== "CHANGE_TO" || action.transition !== null) return record;
+  const copy = { ...action };
+  for (const flag of variantFlags) if (copy[flag] === false) delete copy[flag];
+  return { ...record, actions: [copy] };
+}
+
+function sameReaction(a, b) {
+  return sameDesignValue(comparableReaction(a), comparableReaction(b));
+}
+
+function sameReactions(a, b) {
+  return a.length === b.length && a.every((record, index) => sameReaction(record, b[index]));
+}
+
+// Accept a legacy single action or the current ordered list. A redundant
+// mirror must agree with the first action. Never repair an invalid list.
+function reactionRecord(reaction) {
+  if (!reaction?.trigger?.type) throw new Error("Cannot safely preserve an incomplete reaction.");
+  const { action, ...record } = reaction;
+  if (record.actions === undefined && action) record.actions = [action];
+  if (!Array.isArray(record.actions) || !record.actions.length || record.actions.some((a) => !a?.type)) {
+    throw new Error("Cannot safely preserve an incomplete reaction.");
+  }
+  if (action !== undefined && !sameDesignValue(action, record.actions[0]) &&
+      (!action?.type || record.actions.length !== 1 || !sameReaction(record, { ...record, actions: [action] }))) {
+    throw new Error("Cannot safely preserve an inconsistent reaction mirror.");
+  }
+  return record;
+}
+
+async function addVariantInteractions(input) {
+  requireDesignFields(input, ["sourceId", "connections"]);
+  const { sourceId, connections } = input;
+  if (!designId(sourceId) || !Array.isArray(connections) || !connections.length || connections.length > 2) {
+    throw new Error("Supply one source variant and one or two connections.");
+  }
+  const triggers = new Set();
+  for (const connection of connections) {
+    requireDesignFields(connection, ["trigger", "destinationId"]);
+    const { trigger, destinationId } = connection;
+    if (!variantTriggers.includes(trigger) || triggers.has(trigger) || !designId(destinationId) || destinationId === sourceId) {
+      throw new Error("Use ON_HOVER or ON_PRESS once each and target a different variant.");
+    }
+    triggers.add(trigger);
+  }
+
+  const pageId = figma.currentPage.id;
+  const ids = [sourceId, ...connections.map((c) => c.destinationId)];
+  const variants = await Promise.all(ids.map((id) => figma.getNodeByIdAsync(id)));
+  const source = variants[0];
+  const componentSetId = source?.parent?.id;
+  const read = () => {
+    for (const [i, variant] of variants.entries()) {
+      checkDesignNode(variant, ids[i], pageId);
+      checkLocalComponent(variant);
+      if (variant.parent?.type !== "COMPONENT_SET" || variant.parent.id !== componentSetId) {
+        throw new Error("All variants must belong to the same local component set.");
+      }
+    }
+    const reactions = source.reactions;
+    if (!Array.isArray(reactions) || typeof source.setReactionsAsync !== "function") throw new Error("Variant reaction API is unavailable.");
+    return cloneValue(reactions).map(reactionRecord);
+  };
+  const previous = read();
+  const next = [...previous];
+  const plan = connections.map(({ trigger, destinationId }) => {
+    const requested = variantReaction(trigger, destinationId);
+    const matches = previous.filter((r) => r.trigger.type === trigger);
+    if (matches.length > 1 || (matches.length && !sameReaction(matches[0], requested))) {
+      throw new Error(`Conflicting ${trigger} reaction on ${sourceId}. No interactions were added. Inspect figma_query_page_nodes with nodeIds ["${sourceId}"].`);
+    }
+    if (!matches.length) next.push(requested);
+    return { trigger, destinationId, added: !matches.length };
+  });
+  // setReactionsAsync replaces the entire list. Snapshot it after all lookups,
+  // preflight both triggers, then write once without yielding in between.
+  return applyDesignEdit(pageId, sourceId, previous, next, read, (value) => source.setReactionsAsync(cloneValue(value)),
+    (actual) => ({ sourceId, componentSetId, reactionCount: actual.length, connections: plan }), sameReactions);
+}
+
+function interactionSummary(reaction) {
+  const { trigger: { type: trigger }, action, actions } = reaction;
+  const summary = {
+    trigger, destinationId: null,
+    actionForm: actions === undefined ? (action === undefined ? "none" : "action") : (action === undefined ? "actions" : "both"),
+    actionCount: Array.isArray(actions) ? actions.length : action ? 1 : 0,
+  };
+  // Do not expose URLs, variable values, conditionals or arbitrary action fields.
+  let record;
+  try { record = reactionRecord(reaction); }
+  catch (_) { return { ...summary, issue: "invalid-reaction" }; }
+  const first = record.actions[0];
+  if (record.actions.length !== 1) summary.issue = "multiple-actions";
+  else if (first.type !== "NODE" || first.navigation !== "CHANGE_TO") summary.issue = "not-change-to";
+  else if (!designId(first.destinationId)) summary.issue = "invalid-destination";
+  else if (first.transition !== null) summary.issue = "non-instant";
+  else {
+    const flags = variantFlags.filter((key) => typeof first[key] === "boolean");
+    if (flags.length) summary.flags = Object.fromEntries(flags.map((key) => [key, first[key]]));
+    if (sameReaction(record, variantReaction(trigger, first.destinationId))) summary.destinationId = first.destinationId;
+    else summary.issue = "non-default-fields";
+  }
+  return summary;
+}
+
+function variantState(component) {
+  const reactions = component.reactions;
+  if (!Array.isArray(reactions)) throw new Error("Variant reaction readback is unavailable.");
+  const interactions = [];
+  const counts = new Map();
+  let interactionCount = 0;
+  for (const reaction of reactions) {
+    const trigger = reaction?.trigger?.type;
+    if (!variantTriggers.includes(trigger)) continue;
+    interactionCount++;
+    counts.set(trigger, (counts.get(trigger) ?? 0) + 1);
+    if (interactions.length < 10) interactions.push(interactionSummary(cloneValue(reaction)));
+  }
+  for (const item of interactions) if (counts.get(item.trigger) > 1) item.duplicate = true;
+  return { componentSetId: component.parent.id, reactionCount: reactions.length, interactionCount, interactions };
+}
+
+async function inspectDesignNodes(input) {
+  const { nodeIds, collectionId } = input;
+  if (!Array.isArray(nodeIds) || !nodeIds.length || nodeIds.length > 10 || nodeIds.some((id) => !designId(id)) ||
+      new Set(nodeIds).size !== nodeIds.length || input.query || input.selector || input.nodeTypes || input.includeHierarchy) {
+    throw new Error("Inspect up to ten unique current-page IDs without filters or hierarchy.");
+  }
+  const page = figma.currentPage;
+  const pageId = page.id;
+  if (collectionId !== undefined) await modeCollection(collectionId);
+  const targets = await Promise.all(nodeIds.map((id) => figma.getNodeByIdAsync(id)));
+  const mains = await Promise.all(targets.map((node, i) => {
+    checkDesignNode(node, nodeIds[i], pageId);
+    if (node.type === "INSTANCE") return node.getMainComponentAsync?.();
+  }));
+  const nodes = targets.map((node, i) => {
+    checkDesignNode(node, nodeIds[i], pageId);
+    const summary = { id: node.id, name: node.name.slice(0, 120), type: node.type };
+    if ("constraints" in node) summary.constraints = constraintSnapshot(node);
+    if ("layoutPositioning" in node) summary.layoutPositioning = node.layoutPositioning;
+    if (collectionId !== undefined) Object.assign(summary, { collectionId }, modeState(node, collectionId));
+    if (node.type === "INSTANCE") {
+      const owner = exposureOwner(node);
+      const keys = Object.keys(node.componentProperties ?? {});
+      Object.assign(summary, exposureState(node), {
+        mainComponentId: mains[i]?.id ?? null,
+        exposureOwner: owner ? { id: owner.id, type: owner.type } : null,
+        propertyCount: keys.length, propertyKeys: keys.slice(0, 20).filter((key) => key.length <= 300),
+      });
+    }
+    if (node.type === "COMPONENT_SET") {
+      const variants = variantComponents(node);
+      summary.variantCount = variants.length;
+      summary.variants = variants.slice(0, 10).map((variant) => ({ id: variant.id, name: variant.name.slice(0, 120) }));
+    }
+    if (node.type === "COMPONENT" && node.parent?.type === "COMPONENT_SET") Object.assign(summary, variantState(node));
+    return summary;
+  });
+  return { page: { id: pageId, name: page.name.slice(0, 120) }, count: nodes.length, nodes };
+}
+
+// ---- Components ------------------------------------------------------------
 
 async function createComponents(input, imported) {
   const fail = (message) => { throw new Error(`No components were created: ${message}`); };
@@ -2401,7 +2892,11 @@ async function createComponents(input, imported) {
       return { createdNodeIds: components.map((node) => node.id), verifiedCount: components.length };
     }
     focus(components[0]);
-    return { createdNodeIds: components.map((component) => component.id), components: components.map((component) => serializeNode(component)) };
+    return {
+      pageId: figma.currentPage.id,
+      createdNodeIds: components.map((component) => component.id),
+      components: components.map((component, i) => ({ ...serializeNode(component), sourceNodeId: input.nodeIds[i] })),
+    };
   } catch (error) {
     const createdNodeIds = components.map((component) => component.id);
     const uncertain = convertingId ? ` Inspect source ${convertingId} before retrying.` : "";
@@ -2896,7 +3391,7 @@ async function getComponentKeys(input) {
     if (seen.has(id)) continue;
     seen.add(id);
     const node = await figma.getNodeByIdAsync(id);
-    if (!node) fail(`${id} was not found.`);
+    if (!node) fail(`${id} was not found. ${conversionHint}`);
     if (node.type !== "COMPONENT" && node.type !== "COMPONENT_SET") fail(`${node.name} (${id}) is ${node.type}, not a component or component set.`);
     entries.push(componentKeyEntry(node));
   }
@@ -3026,7 +3521,7 @@ async function setDescription(input) {
     seen.add(item.id);
     if (typeof item.description !== "string") fail(`${item.id} needs a description string.`);
     const found = await describeTarget(item.id);
-    if (!found) fail(`${item.id} was not found.`);
+    if (!found) fail(`${item.id} was not found.` + (/^(VariableID|S):/.test(item.id) ? "" : " " + conversionHint));
     if (found.kind === "node" && found.target.type !== "COMPONENT" && found.target.type !== "COMPONENT_SET") fail(`${found.target.name} (${item.id}) is ${found.target.type}; only components and component sets carry descriptions.`);
     plan.push({ ...found, id: item.id, description: item.description, descriptionMarkdown: item.descriptionMarkdown });
   }
@@ -3233,6 +3728,7 @@ const orderedBatchActions = {
   createFrame: { fields: ["parentId"], outputs: () => 1 },
   renameNodes: { items: "renames", fields: ["nodeId"], outputs: () => 0 },
   setLayout: { fields: ["nodeId"], outputs: () => 0 },
+  setConstraints: { fields: ["nodeId"], outputs: () => 0 },
   createComponents: { arrays: ["nodeIds"], outputs: (input) => input.nodeIds.length },
   combineAsVariants: { arrays: ["componentIds"], outputs: () => 1 },
   createComponentInstance: { fields: ["componentId", "parentId"], outputs: () => 1 },
@@ -3271,7 +3767,7 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
     }
   };
   checkInitialPage();
-  if (!Array.isArray(steps) || steps.length < 1 || steps.length > 12) throw new Error("Batches require 1 to 12 ordered steps.");
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > 24) throw new Error("Batches require 1 to 24 ordered steps.");
   const planned = new Map();
   const consumed = new Set();
   let importGroup;
@@ -3299,13 +3795,14 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
       const count = list ? step.input[list]?.length : 1;
       if (!count || count > 12) throw new Error("Limit each direct action to 1 to 12 targets.");
       writes += count + (step.action === "combineAsVariants" ? 1 : 0);
-      if (writes > 32) throw new Error("Limit one batch to 32 direct writes.");
+      if (writes > 48) throw new Error("Limit one batch to 48 direct writes.");
     }
     const count = group ? planned.get(group).count : spec.outputs(step.input);
     if (step.action === "createComponents" && ["names", "descriptions", "descriptionMarkdowns"].some((key) =>
         step.input[key] !== undefined && step.input[key].length !== count)) throw new Error("Component metadata must match the output count.");
     if (step.action === "createComponentInstance" && (step.input.componentKey !== undefined || step.input.componentId === undefined)) throw new Error("A batch instance requires a local component or set ID.");
     if (step.action === "setLayout" && step.input.nodeId === undefined) throw new Error("A batch layout action requires an explicit node ID.");
+    if (step.action === "setConstraints") validateConstraintsInput(step.input, true);
     if (step.action === "renameNodes" && (!Array.isArray(step.input.renames) || step.input.renames.some((item) => typeof item?.expectedName !== "string"))) {
       throw new Error("Each batch rename requires expectedName.");
     }
@@ -3323,13 +3820,15 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         if (!source || consumed.has(reference.from) || Object.keys(reference).some((k) => k !== "from" && k !== "index") ||
           !Number.isInteger(index) || index < 0 || index >= source.count ||
           !acceptsBatchSource(step.action, targets.size, source.action)) invalid();
+        if (step.action === "setConstraints" && source.topLevel) throw new Error("Top-level layers need a containing frame for constraints. No steps ran.");
         key = `step:${reference.from}:${index}`;
       }
       if (targets.has(key)) throw new Error("A batch action cannot repeat the same target.");
       targets.add(key);
       return reference;
     });
-    planned.set(step.id, { action: step.action, count, group });
+    const topLevel = ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
+    planned.set(step.id, { action: step.action, count, group, topLevel });
   }
 
   let pageChanged = false;
@@ -3354,9 +3853,8 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         const input = group ? { ...step.input, nodeIds: resultsByStep.get(group) } : mapBatchNodeIds(spec, step.input, (value) => {
           const id = value === undefined || typeof value === "string" ? value : resultsByStep.get(value.from)?.[value.index ?? 0];
           if (value !== undefined && !id) throw new Error("Previous step did not return the referenced node.");
-          // The instance handler uses an exact async lookup and verifies
-          // page ancestry. Avoid walking the whole page for each target.
-          if (id && step.action !== "setInstanceProperties") sceneNode(id);
+          // These handlers do their own exact lookup and page ancestry check.
+          if (id && step.action !== "setInstanceProperties" && step.action !== "setConstraints") sceneNode(id);
           return id;
         });
         attempted = true;
@@ -3384,12 +3882,14 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         }
         resultsByStep.set(step.id, createdNodeIds);
         completed.push({ id: step.id, action: step.action, createdNodeIds, mutatedNodeIds: nodeIds(result?.mutatedNodeIds),
+          ...(step.action === "setConstraints" ? { nodeId: result.nodeId, previous: result.previous, value: result.value } : {}),
           ...(result.verifiedCount !== undefined ? { verifiedCount: result.verifiedCount } : {}) });
       } catch (error) {
         return {
           ok: false, pageId, completed,
           failed: {
-            id: step.id, action: step.action, error: errorMessage(error), mayHaveChangedCanvas: attempted,
+            id: step.id, action: step.action, error: errorMessage(error),
+            mayHaveChangedCanvas: step.action === "setConstraints" ? Boolean(error?.uncertainNodeIds?.length) : attempted,
             createdNodeIds: nodeIds(error?.createdNodeIds), mutatedNodeIds: nodeIds(error?.mutatedNodeIds),
             uncertainNodeIds: nodeIds(error?.uncertainNodeIds),
           },
@@ -3423,6 +3923,7 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   }
 
   if (name === "queryPageNodes") {
+    if (input.nodeIds !== undefined || input.collectionId !== undefined) return inspectDesignNodes(input);
     const nodes = descendantsForQuery(input);
     if (input.includeHierarchy) {
       return {
@@ -3808,6 +4309,9 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   }
 
   if (name === "createVariables") return createVariables(input);
+  if (name === "setVariableMode") return setVariableMode(input);
+  if (name === "setInstanceExposure") return setInstanceExposure(input);
+  if (name === "addVariantInteractions") return addVariantInteractions(input);
   if (name === "bindVariables") return bindVariables(input);
   if (name === "createTextStyles") return createTextStyles(input);
   if (name === "createEffectStyles") return createEffectStyles(input);
@@ -3818,6 +4322,7 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   if (name === "componentProperties") return componentProperties(input);
   if (name === "createPage") return createPage(input);
   if (name === "setLayout") return setLayout(input);
+  if (name === "setConstraints") return setConstraints(input, checkContext);
   if (name === "setDescription") return setDescription(input);
   if (name === "importSvgFiles") return importSvgFiles(input);
   if (name === "setInstanceProperties") return setInstanceProperties(input);
@@ -3835,7 +4340,14 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   throw new Error(`Unsupported command: ${name}`);
 }
 
+figma.on?.("currentpagechange", updatePanelContext);
 figma.ui.onmessage = async (message) => {
-  if (message.type === "start") startBridge();
-  if (message.type === "resize" && [250, 540].includes(message.height)) figma.ui.resize(380, message.height);
+  if (message?.type === "start" && !panelChannel &&
+      typeof message.panelChannel === "string" && /^[a-f0-9]{32}$/.test(message.panelChannel)) {
+    panelChannel = message.panelChannel;
+    startBridge();
+  }
+  if (message?.type === "resize" && panelChannel && message.panelChannel === panelChannel && [250, 600].includes(message.height)) figma.ui.resize(380, message.height);
 };
+
+figma.showUI(__html__, { width: 380, height: 250, title: "Local MCP Bridge" });

@@ -267,7 +267,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     "figma_set_text_case", "figma_inspect_canvas_layout", "figma_create_section", "figma_rename_nodes",
     "figma_create_variables", "figma_bind_variables", "figma_create_text_styles", "figma_create_effect_styles", "figma_create_paint_styles", "figma_apply_styles",
     "figma_create_components", "figma_set_description", "figma_combine_as_variants", "figma_component_properties", "figma_create_page", "figma_set_layout",
-    "figma_import_svg", "figma_import_svg_files",
+    "figma_import_svg", "figma_import_svg_files", "figma_set_constraints",
     "figma_set_instance_properties", "figma_unbind_variables", "figma_get_component_keys", "figma_duplicate_node", "figma_query_page_nodes",
   ]) {
     assert.ok(toolNames.has(name), `${name} should be advertised`);
@@ -365,6 +365,9 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   assert.equal(status.connected, true);
   assert.equal(status.plugin.pageName, "Campaign");
   assert.equal(status.mcpProcess.role, "owner");
+  assert.equal(status.mcpProcess.version, packageVersion);
+  assert.equal(status.bridge.parentProcessId, process.pid);
+  assert.match(status.warnings.join(" "), /Plugin lacks design-system-v2.*Reopen Local MCP Bridge/);
 
   const proxyChild = spawn(process.execPath, [new URL(process.env.FIGMA_TEST_BUNDLED === "1" ? "../dist/server.mjs" : "../server.mjs", import.meta.url).pathname], {
     cwd: new URL("../..", import.meta.url).pathname,
@@ -396,6 +399,9 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   assert.equal(proxyStatus.connected, true);
   assert.equal(proxyStatus.mcpProcess.role, "proxy");
   assert.equal(proxyStatus.mcpProcess.ownerProcessId, child.pid);
+  assert.equal(proxyStatus.mcpProcess.version, packageVersion);
+  assert.equal(proxyStatus.mcpProcess.parentProcessId, process.pid);
+  assert.equal(proxyStatus.bridge.port, port);
 
   async function serveOne(expectedName, createResult) {
     while (true) {
@@ -626,7 +632,10 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
   await rejectsInput("figma_apply_styles", { nodeId: "1:1" }, /at least one style ID/);
 
   const componentArgs = { nodeIds: ["1:1", "1:2"], names: ["flags/NZ", "flags/AU"], descriptions: ["New Zealand flag. NZ, Aotearoa", "Australia flag. AU"], descriptionMarkdowns: ["**NZ**", "**AU**"] };
-  await forwards("figma_create_components", "createComponents", componentArgs, componentArgs, { createdNodeIds: ["1:1", "1:2"] });
+  await forwards("figma_create_components", "createComponents", componentArgs, componentArgs, {
+    createdNodeIds: ["1:11", "1:12"],
+    components: [{ sourceNodeId: "1:1", id: "1:11" }, { sourceNodeId: "1:2", id: "1:12" }],
+  });
   await rejectsInput("figma_create_components", { nodeIds: ["1:1", "1:2"], names: ["flags/NZ"] }, /names must have one entry per node ID/);
   await rejectsInput("figma_create_components", { nodeIds: ["1:1"], descriptions: ["a", "b"] }, /descriptions must have one entry per node ID/);
   await rejectsInput("figma_create_components", { nodeIds: [] });
@@ -1105,6 +1114,20 @@ test("session replacement distinguishes queued and dispatched batch outcomes", a
   }
 });
 
+test("a dispatched batch timeout requires inspection before retry", async () => {
+  const harness = await commandHarness();
+  harness.session.batchContextId = "context";
+  harness.session.info.pageId = "0:1";
+  const pending = harness.send("runBatch", { contextId: "context", pageId: "0:1", steps: [] });
+  await harness.request("GET", "/v1/poll?sessionId=test");
+  harness.expire();
+  await assert.rejects(pending, (error) => {
+    assert.match(error.message, /dispatched.*unknown.*inspect page 0:1.*what landed before retrying/i);
+    assert.doesNotMatch(error.message, /nothing was written/i);
+    return true;
+  });
+});
+
 test("queued timeout removes the command before polling resumes", async () => {
   const harness = await commandHarness();
   const result = harness.send();
@@ -1210,12 +1233,82 @@ for (const dispatched of [false, true]) {
   });
 }
 
+const proxyProcess = {
+  host: "127.0.0.1", port: 3846, process: { pid: 501 }, launchParentPid: 500,
+  bridgeVersion: "current", initialBridgeRole: Promise.resolve(), bridgeRole: "proxy",
+};
+
+test("status distinguishes a stale listener from a stale plugin, even on matching versions", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const capabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"];
+  const bridge = { role: "owner", processId: 101, version: "current", capabilities };
+  const plugin = { pluginVersion: "current", capabilities };
+  const proxy = vm.createContext({
+    ...proxyProcess, sharedCapabilities: capabilities,
+    async ownerRequest(path) {
+      assert.equal(path, "/v1/status");
+      return { bridge, connected: true, plugin };
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("async function bridgeStatusForMcp("), source.indexOf("function output(")), proxy);
+  const healthy = await proxy.bridgeStatusForMcp();
+  assert.equal(healthy.warnings, undefined);
+  assert.deepEqual({ ...healthy.mcpProcess }, { role: "proxy", processId: 501, parentProcessId: 500, ownerProcessId: 101, version: "current" });
+  bridge.capabilities = capabilities.filter((c) => c !== "design-system-v2");
+  const stale = await proxy.bridgeStatusForMcp();
+  assert.equal(stale.connected, true);
+  assert.equal(stale.warnings.length, 1);
+  assert.match(stale.warnings[0], /Owner lacks design-system-v2.*PID 101.*127\.0\.0\.1:3846.*proxy.*PID 501.*lsof.*Restart the owning client/);
+  bridge.capabilities = capabilities;
+  bridge.version = "old";
+  assert.match((await proxy.bridgeStatusForMcp()).warnings[0], /versions differ.*version old.*version current/);
+  bridge.version = "current";
+  plugin.pluginVersion = "old";
+  assert.match((await proxy.bridgeStatusForMcp()).warnings[0], /Plugin and MCP versions differ.*Reopen/);
+  plugin.pluginVersion = "current";
+  plugin.capabilities = [];
+  assert.match((await proxy.bridgeStatusForMcp()).warnings[0], /Plugin lacks .*design-system-v2.*Reopen/);
+  proxy.ownerRequest = async () => ({});
+  await assert.rejects(proxy.bridgeStatusForMcp(), /127\.0\.0\.1:3846.*lsof/);
+});
+
+test("design edits reject an old owner before forwarding and identify the target when a proxy reply is lost", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const capabilities = ["design-system-v1", "ordered-batch-v2"];
+  let commands = 0;
+  const proxy = vm.createContext({
+    ...proxyProcess,
+    async ownerRequest(path) {
+      if (path === "/v1/status") return { bridge: { capabilities, processId: 101, version: "old" } };
+      commands++;
+      throw new Error("Lost owner response");
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("function needsDesignSystemTools("), source.indexOf("function sendLocalCommand(")) +
+    source.slice(source.indexOf("async function sendCommand("), source.indexOf("function output(")), proxy);
+  for (const name of ["setVariableMode", "setInstanceExposure", "addVariantInteractions", "queryPageNodes"]) {
+    await assert.rejects(proxy.sendCommand(name, { nodeIds: ["1:2"] }), /design-system-v2.*PID 101.*:3846.*version old.*proxy.*lsof.*no command was sent/i);
+  }
+  assert.equal(commands, 0);
+  capabilities.push("design-system-v2", "ordered-batch-v1", "ordered-batch-v3");
+  const input = { nodeId: "1:2", horizontal: "MIN", vertical: "SCALE" };
+  const batch = { steps: [{ id: "pin", action: "setConstraints", input }] };
+  for (const [name, args] of [["setConstraints", input], ["runBatch", batch]]) {
+    await assert.rejects(proxy.sendCommand(name, args), /Owner lacks constraints-v1.*PID 101.*no command was sent/i);
+  }
+  assert.equal(commands, 0);
+  capabilities.push("constraints-v1");
+  await assert.rejects(proxy.sendCommand("setConstraints", input), /unknown.*1:2/);
+  await assert.rejects(proxy.sendCommand("setInstanceExposure", { instanceId: "1:2" }), /unknown.*1:2/);
+  assert.equal(commands, 2);
+});
+
 test("a proxy refuses an old owner before sending a tracked command", async () => {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
   for (const compatible of [false, true]) {
     const requests = [];
     const sandbox = {
-      initialBridgeRole: Promise.resolve(), bridgeRole: "proxy",
+      ...proxyProcess,
       trackedCompositionCapability: "tracked-composition-v1",
       async ownerRequest(path, options) {
         requests.push({ path, options });

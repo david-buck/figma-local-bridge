@@ -42,6 +42,63 @@ function overrides(h, item = {}) {
 }
 
 const summary = { detail: "summary" };
+test("batch guidance packs 20 instance edits into two steps without changing successful replies", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const tool = (await h.list()).tools.find((tool) => tool.name === "figma_run_batch");
+  assert.match(tool.description, /group repeated edits in one step when the action supports a list/i);
+  const action = "setInstanceProperties";
+  const items = Array.from({ length: 20 }, () => overrides(h, { nodeId: h.main.createInstance().id }).input.items[0]);
+  const edit = (id, items) => ({ id, action, input: { items } });
+  const rejected = await h.batch([edit("edit", items)], summary);
+  assert.equal(rejected.isError, true);
+  assert.match(content(rejected), /setInstanceProperties.*20 targets.*12 per step/i);
+  assert.match(content(rejected), /use 2 steps in the same call/i);
+  assert.match(content(rejected), /nothing was written/i);
+  assert.equal(h.events.length, 0);
+  assert.equal(h.undo, 0);
+
+  const split = [edit("a", items.slice(0, 12)), edit("b", items.slice(12))];
+  const reply = await h.batch(split, summary);
+  assert.equal(h.events.length, 1);
+  assert.equal(h.undo, 1);
+  assert.deepEqual(reply.content, [{ type: "text", text: JSON.stringify({
+    ok: true, pageId: h.identity.pageId, completed: [
+      { id: "a", action, created: 0, mutated: 12, verifiedCount: 12 },
+      { id: "b", action, created: 0, mutated: 8, verifiedCount: 8 },
+    ], unattempted: [],
+  }) }]);
+});
+
+test("split advice counts the whole batch, including the new variant set and all extra steps", async (t) => {
+  for (const withoutLargeBatch of [false, true]) {
+    const h = await fixture(t, { proxy: true, withoutLargeBatch });
+    const edit = overrides(h);
+    edit.input.items = Array.from({ length: 20 }, (_, i) => ({ ...edit.input.items[0], nodeId: "2:" + i }));
+    const variants = { id: "set", action: "combineAsVariants", input: {
+      name: "Row", componentIds: Array.from({ length: 12 }, (_, i) => "3:" + i),
+    } };
+    const reply = await h.batch([edit, variants]);
+    assert.equal(reply.isError, true);
+    assert.match(content(reply), /3 steps and 33 direct writes/);
+    assert.equal(content(reply).includes("same call"), !withoutLargeBatch);
+    const others = Array.from({ length: withoutLargeBatch ? 11 : 23 }, (_, i) => ({ ...rename(h), id: "r" + i }));
+    const full = await h.batch([...others, edit]);
+    assert.match(content(full), /separate calls/i);
+    assert.doesNotMatch(content(full), /same call/i);
+    assert.equal(h.events.length, 0);
+  }
+});
+
+test("oversized component creation does not advise a split that changes output references", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const result = await h.batch([{ id: "components", action: "createComponents", input: {
+    nodeIds: Array.from({ length: 20 }, (_, i) => "2:" + i),
+  } }]);
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(content(result), /same call/i);
+  assert.equal(h.events.length, 0);
+});
+
 test("bundled proxy converts 60 local assets in order, verifies metadata and retains selected IDs", async (t) => {
   const h = await fixture(t, { proxy: true });
   const tools = (await h.list()).tools;
@@ -234,7 +291,8 @@ test("bad plugin results cannot be compacted and undo warnings retain full IDs",
     h.alterReply = alter;
     const reply = await h.batch([rename(h), overrides(h)], summary);
     assert.equal(reply.isError, true);
-    assert.match(content(reply), /unknown.*inspect/i);
+    assert.match(content(reply), /unknown.*inspect page 0:1.*what landed before retrying/i);
+    assert.doesNotMatch(content(reply), /nothing was written/i);
   }
   resetDocument(h);
   delete h.alterReply;
@@ -255,4 +313,49 @@ test("legacy plugins keep v1 batch success and reject v2 before dispatch", async
   const result = parse(await h.batch([rename(h)]));
   assert.deepEqual(result.completed[0], { id: "rename", action: "renameNodes", mutatedNodeIds: [h.main.id], createdNodeIds: [] });
   assert.equal(h.events.length, 1);
+});
+
+function renamePair(h, length) {
+  return Array.from({ length }, (_, index) => ({
+    id: "rename" + index, action: "renameNodes",
+    input: { renames: [h.main, h.other].map((node) => ({ nodeId: node.id,
+      expectedName: index === 0 ? "Row" : "Row " + index, name: "Row " + (index + 1) })) },
+  }));
+}
+
+test("24 steps and 48 direct writes complete in one verified proxy dispatch", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const steps = renamePair(h, 24);
+  const tooManyWrites = structuredClone(steps);
+  tooManyWrites.at(-1).input.renames.push({ nodeId: h.icon.id, expectedName: "Icon", name: "New Icon" });
+  const overWrites = await h.batch(tooManyWrites);
+  assert.equal(overWrites.isError, true);
+  assert.match(content(overWrites), /49 direct writes.*48 direct writes.*nothing was written/i);
+  const overSteps = await h.batch(renamePair(h, 25));
+  assert.equal(overSteps.isError, true);
+  assert.match(content(overSteps), /25 steps.*24 steps.*nothing was written/i);
+  assert.equal(h.events.length, 0);
+  assert.equal(h.undo, 0);
+  assert.equal(h.main.name, "Row");
+  const r = parse(await h.batch(steps, { ...summary, includeIds: steps.map(({id}) => id) }));
+  assert.equal(r.completed.length, 24);
+  assert.equal(h.events.length, 1);
+  assert.equal(h.undo, 1);
+  assert.equal(h.main.name, "Row 24");
+  assert.equal(h.other.name, "Row 24");
+});
+
+test("larger batches stop before dispatch with an older plugin; original batches still work", async (t) => {
+  const h = await fixture(t, { proxy: true, withoutLargeBatch: true });
+  for (const steps of [renamePair(h, 13), Array.from({length: 3}, (_, i) => ({
+    id: "bulk" + i, action: "renameNodes", input: {renames: Array.from({length: 11}, (_, j) =>
+      ({nodeId: `${i + 2}:${j + 1}`, expectedName: "Old", name: "New"}))},
+  }))]) {
+    const blocked = await h.batch(steps);
+    assert.equal(blocked.isError, true);
+    assert.match(content(blocked), /ordered-batch-v3.*No command was sent/);
+  }
+  assert.equal(h.events.length, 0);
+  const r = parse(await h.batch(renamePair(h, 12)));
+  assert.equal(r.completed.length, 12);
 });
