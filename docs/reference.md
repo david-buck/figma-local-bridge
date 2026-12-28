@@ -362,3 +362,24 @@ With `compact-nodes-v1` on both sides, use `figma_query_page_nodes` with `detail
 - A flat scan stops at the requested result limit or rejects after 20,000 visits, depth 128 or 100,000 selector checks. Hierarchy limits roots separately and rejects above 2,000 returned nodes. Plugin and MCP reads reject above 1 MiB. Reduce fields, limit or maxDepth. Use exact IDs if a scan exceeds budget. A failed count is unknown.
 - With `read-properties-v1` use `figma_component_properties` with `nodeId` and `readOnly:true` alone. It reports the owner ID and actual definitions, including a variant's set, without selection, edits or undo.
 - With `compact-writes-v1` pass `detail:"summary"` to standalone `figma_set_instance_properties` or `figma_create_components`. Successful calls retain every updated or created ID in input order. Omit detail for per-item results. After failure, inspect requested IDs, any replacement IDs and uncertain targets before retrying.
+
+## Vector replacement feasibility check
+
+**Held.** There is no replacement tool. Only run this experiment with separate permission in a disposable local Design file and an isolated development-plugin test harness. Never use an open production file, the bridge command channel or an installed plugin for the experiment. [VectorNode](https://developers.figma.com/docs/plugins/api/VectorNode/) documents automatic geometry changes. [InstanceNode](https://developers.figma.com/docs/plugins/api/InstanceNode/) exposes overrides. Neither proves that a colour override survives editing the main vector.
+
+1. Make a local main with one 16×16 square VECTOR at (4,4) in a 24×24 frame. Name it Mark, set both constraints to CENTER and bind its solid fill to a local blue colour variable. Place three linked instances. Leave one inherited, override the second child fill to red and bind the third to a different green variable. Change the blue variable once to prove inheritance and both overrides. Record each main, instance and child ID, name, constraints, x/y, width/height, transforms, fill arrays, alias IDs, `instance.overrides` and a screenshot.
+2. Start with this fixed, trusted fixture in the scratch harness, with `original` referring to the verified main's existing vector. No file reads, transforms, flattening or paint assignment.
+
+```js
+const tmp = figma.createNodeFromSvg('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M0 0H16L8 16Z"/></svg>')
+try {
+  const [v] = tmp.children
+  if (tmp.children.length !== 1 || v.type !== "VECTOR" || !v.vectorPaths.length) throw Error("Stop")
+  original.vectorPaths = v.vectorPaths
+} finally {
+  tmp.remove()
+}
+```
+
+3. Reacquire all nodes by ID after propagation and after reopening the scratch file. Compare all recorded values and the visible triangle on each instance. Change blue again and confirm only the inherited child follows. Record automatic bounds drift separately. Undo and check restoration. If any override, alias or identity changes, stop and report the before/after evidence. Do not reconstruct overrides or swap nodes.
+4. On fresh copies repeat using `await original.setVectorNetworkAsync(v.vectorNetwork)`, then a stroked open path with no fill and `v.outlineStroke()` on the temporary vector only. Require one non-null outlined VECTOR, remove any separately returned temporary output in cleanup and check for leftovers. Try different bounds and two independently coloured mains. A future operation must preflight every input, reuse the existing trusted SVG path and markup checks and reject multi-vector, mixed, empty or ambiguous reductions before editing originals. No implementation decision until the native comparison passes.
