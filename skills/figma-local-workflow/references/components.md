@@ -14,6 +14,12 @@ When multiple choices remain plausible, call `figma_resolve_design_choice`. If `
 4. Treat the returned instances as possible impact. Check `incomplete` and `samplePartial`. A sample cannot establish all losses. Do not set `acceptLossRisk:true` merely to clear a stop. Confirm the intended scope and acceptable loss first. Without adequate evidence, preserve the source and explain the uncertainty.
 5. Try one item on authorised scratch work. Compare the same instance IDs afterwards, including unchanged neighbours, direct and nested overrides, styles, text, bounds, aliases and property links. Check native behaviour in Desktop when bridge evidence is incomplete.
 
+## Replace vector shapes
+
+For approved scratch verification, check matching versions and `vector-replacement-v1` on owner and plugin. Use standalone `figma_replace_vector_shapes` with fresh `contextId` and `pageId` from [bridge status](bridge-upgrades.md#check-the-active-owner). Give each of 1–12 `items` a local VECTOR `nodeId`, its exact `expectedName` and a trusted absolute `.svg` path in `path`. Target the original filled vector outside instances. Use one simple closed path, or `outlineStroke:true` for one unfilled stroke. The tool keeps x/y and requires matching tight bounds unless you explicitly approve the artwork's intrinsic size with `bounds:"intrinsic"`.
+
+Check the same placed child IDs, colour aliases and overrides after propagation and reopening. The native experiment covered three fixtures. End-to-end Desktop acceptance is pending. On failure keep completed, uncertain, temporary and unattempted IDs. Never swap the original or reconstruct overrides to recover.
+
 ## Build and place
 
 Use the [component model](component-model.md#model-properties-for-complex-components) to separate inherited tokens, independent overrides, nested parts, variants and mutually exclusive choices. Make only missing assets. Build auto-layout frames, bind semantic variables via `figma_bind_variables`, and use `noFill` for intentionally unfilled layers.

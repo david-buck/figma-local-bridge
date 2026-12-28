@@ -6,6 +6,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { openHost } from "./support/batch-host.mjs";
+import { scratchVectors } from "./support/vector-fixtures.mjs";
+import { vectorHost } from "./support/vector-host.mjs";
 
 const mode = "figma_set_variable_mode";
 const expose = "figma_set_instance_exposure";
@@ -13,6 +15,7 @@ const interact = "figma_add_variant_interactions";
 const query = "figma_query_page_nodes";
 const constrain = "figma_set_constraints";
 const batch = "figma_run_batch";
+const replaceVectors = "figma_replace_vector_shapes";
 const stretch = { horizontal: "STRETCH", vertical: "STRETCH" };
 const minimum = { horizontal: "MIN", vertical: "MIN" };
 const pin = (nodeId, axes = stretch) => ({ id: "pin", action: "setConstraints", input: { nodeId, ...axes } });
@@ -1058,4 +1061,49 @@ test("older reconnects rotate contexts, bound status history and reject a displa
   assert.equal(late.status,409);
   assert.match(await late.text(),/newer Figma/);
   assert.equal((await ok(h,"figma_bridge_status",{})).plugin.pageName,"Other");
+});
+
+test("bundled vector replacement checks both peers and context, passes only local artwork and validates recovery", async (t) => {
+  const { dir, paths } = await scratchVectors();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cap = "vector-replacement-v1";
+  for (const proxy of [false, true]) {
+    const legacy = await fixture(t, { proxy, omit: [cap] });
+    await fails(legacy, replaceVectors, { ...legacy.identity, items: [{ nodeId: "1:1", path: paths.triangle }] },
+      /lacks vector-replacement-v1.*No command was sent/);
+    assert.deepEqual(legacy.events, []);
+  }
+  const h = await fixture(t, { proxy: true });
+  const state = vectorHost(h.figma);
+  const status = await ok(h, "figma_bridge_status", {});
+  for (const side of [status.bridge, status.plugin]) assert.ok(side.capabilities.includes(cap));
+  const tool = (await h.list()).tools.find((tool) => tool.name === replaceVectors);
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  assert.deepEqual(tool.inputSchema.properties.items.items.required.sort(), ["nodeId", "path"]);
+  const items = state.items.map(({ svg, ...item }, i) => ({ ...item, path: [paths.triangle, paths.wide, paths.stroke][i] }));
+  delete items[0].bounds;
+  delete items[0].outlineStroke;
+  const args = { ...h.identity, items };
+  const unsafe = join(dir, "unsafe.svg");
+  await writeFile(unsafe, '<svg><script>invalid</script></svg>');
+  for (const entry of [
+    { path: unsafe }, { path: "https://example.org/a.svg" }, { path: "relative.svg" },
+    { path: join(dir, "arbitrary.txt") }, { svg: "<svg/>" }, { script: "invalid" }, { nodeId: items[0].nodeId },
+  ]) await fails(h, replaceVectors, { ...args, items: [items[0], { ...items[1], ...entry }] });
+  await fails(h, replaceVectors, { ...args, pageId: "0:99" }, /changed/);
+  await fails(h, replaceVectors, { ...args, contextId: "00000000-0000-4000-8000-000000000000" }, /changed/);
+  assert.deepEqual(h.events, []);
+
+  const reject = await h.call(replaceVectors, { ...args, items: [items[0], { ...items[1], path: paths.multiple }] });
+  assert.equal(reject.isError, true);
+  assert.deepEqual(JSON.parse(reject.content[0].text).unattemptedNodeIds, state.ids.slice(0, 2));
+  assert.equal(state.imports, 0);
+  const result = await ok(h, replaceVectors, args);
+  assert.deepEqual(result.completed.map((entry) => entry.nodeId), state.ids);
+  assert.deepEqual(h.events.at(-1).input, state.input);
+  assert.equal(state.undo, 1);
+  assert.equal(state.writes.length, 3);
+  h.alterReply = (r) => { r.completed.reverse(); };
+  await fails(h, replaceVectors, args, new RegExp("unknown.*" + state.ids.join(".*")));
+  assert.equal(state.writes.length, 3);
 });

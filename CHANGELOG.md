@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added [`figma_replace_vector_shapes`](docs/reference.md#replace-vector-shapes-in-place) with `vector-replacement-v1` on both sides. It checks trusted local SVGs and temporary geometry before editing original vectors in place. A separate Desktop experiment preserved inherited variable colours and red overrides through a full draft reopen in three cases. The new tool still needs the [end-to-end Desktop check](docs/reference.md#manual-vector-test), including refusal, cleanup, placement, override persistence and undo.
+
 ## 1.2.0 — 2026-12-29
 
 - Place, duplicate or reorder individual layers by final child index with `layer-index-v1`. See [supported tools and the Desktop check](docs/reference.md#layer-order).

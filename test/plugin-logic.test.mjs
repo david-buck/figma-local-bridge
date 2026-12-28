@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { vectorHost } from "./support/vector-host.mjs";
+import { vectors } from "./support/vector-fixtures.mjs";
 
 async function loadPluginHelpers({ fetchImpl = fetch } = {}) {
   const pluginPath = new URL("../plugin/code.js", import.meta.url);
@@ -3077,4 +3079,205 @@ test("a failed initial session check cannot run a write, including generic trans
   configurePage(figma,[node]);
   await assert.rejects(executeWithHeartbeat("session",{name:"moveResizeReparent",input:{nodeId:node.id,x:80}}),/Heartbeat offline/);
   assert.equal(node.x,4);
+});
+
+async function vectorFixture() {
+  const { execute, figma, commitCommandUndo, activityForCommand } = await loadPluginHelpers();
+  const state = vectorHost(figma);
+  const name = "replaceVectorShapes";
+  assert.equal(activityForCommand(name).mutating, true);
+  state.figma = figma;
+  state.run = async (verify = async () => {}) => {
+    const result = await execute(name, state.input, undefined, verify);
+    commitCommandUndo(name, result);
+    assert.equal(state.listeners.size, 0);
+    return plain(result);
+  };
+  return state;
+}
+
+test("vector replacement verifies all three native write paths on disposable geometry first", async () => {
+  for (const nested of [true, false]) {
+    const h = await vectorFixture();
+    h.nestedOutline = nested;
+    const capture = () => h.targets.map(({ id, name, constraints, x, y, fills, boundVariables, parent }) =>
+      structuredClone({ id, name, constraints, x, y, fills, boundVariables, parent: parent.id }));
+    const original = capture();
+    const result = await h.run();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.completed.map((e) => [e.nodeId, e.method, e.outlined, e.after.width, e.after.height]), [
+      [h.ids[0], "vectorPaths", false, 40, 40],
+      [h.ids[1], "setVectorNetworkAsync", false, 55, 30],
+      [h.ids[2], "vectorPaths", true, 34, 32],
+    ]);
+    assert.deepEqual(capture(), original);
+    assert.equal(h.outlines, 1);
+    assert.equal(h.undo, 1);
+    assert.equal(h.page.children.length, 3);
+    assert.deepEqual(h.writes, [[h.ids[0], "paths", 3], [h.ids[1], "network", 3], [h.ids[2], "paths", 3]]);
+    const unchanged = await h.run();
+    assert.deepEqual(unchanged.completed.map((entry) => entry.method), ["unchanged", "unchanged", "unchanged"]);
+    assert.equal(h.writes.length, 3);
+    assert.equal(h.undo, 1);
+  }
+});
+
+test("vector replacement rejects duplicate, oversized and unsafe wire inputs before creating nodes", async () => {
+  const h = await vectorFixture();
+  const original = h.items[1];
+  h.items[1] = h.items[0];
+  await assert.rejects(h.run(), /unique/);
+  for (const bad of [
+    { path: "/local.svg" }, { script: "forbidden" }, { bounds: "stretch" }, { outlineStroke: "false" },
+    { svg: "é".repeat(1024 * 1024 + 1) }, { svg: vectors.multiple }, { svg: vectors.stroke },
+    { svg: vectors.square, outlineStroke: true },
+    ...['transform="scale(2)"', 'fill="url(#gradient)"', 'style="background:red"', 'onload="x"', 'stroke="#000"']
+      .map((attr) => ({ svg: vectors.triangle.replace("<path ", "<path " + attr + " ") })),
+    ...["M0 0L1 1ZM2 2L3 3Z", "M0 0L100001 1Z", "M0 0L1e900 10Z", "M0 0L1 1", "M NaN 0L1 2Z", " "]
+      .map((d) => ({ svg: vectors.square.replace(/ d="[^"]+"/, ' d="' + d + '"') })),
+    { svg: vectors.wide.replace('width="55"', 'width="44"') },
+  ]) {
+    h.items[1] = { ...original, ...bad };
+    const result = await h.run();
+    assert.equal(result.failed?.nodeId, original.nodeId, JSON.stringify(result));
+    assert.equal(result.failed.phase, "preflight");
+    assert.deepEqual(result.unattemptedNodeIds, h.ids);
+  }
+  assert.equal(h.imports, 0);
+  assert.equal(h.undo, 0);
+});
+
+test("vector replacement preflights every target and rejects protected, ambiguous or off-page artwork", async () => {
+  for (const change of [
+    (n) => { n.type = "RECTANGLE"; }, (n) => { n.name = "Stale"; }, (n) => { n.removed = true; },
+    (n) => { n.parent.remote = true; }, (n) => { n.parent.locked = true; }, (n) => { n.locked = true; },
+    (n) => { n.parent.parent = { type: "PAGE", id: "5:2" }; },
+    ...["SLOT", "INSTANCE", "BOOLEAN_OPERATION", "GROUP"].map((type) => (n) => { n.parent.type = type; }),
+    (n) => { n.parent.layoutMode = "HORIZONTAL"; }, (n) => { n.matrix = [[-1, 0, 10], [0, 1, 10]]; },
+    (n) => { n.strokes = n.fills; }, (n) => { n.fills.push(n.fills[0]); }, (n) => { n.fills = Symbol("mixed"); },
+    (n) => { n.paths.push(n.paths[0]); }, (n) => { n.paths = []; }, (n) => { n.width = 0; },
+    (n) => { n.vectorNetwork.regions[0].fillStyleId = "independent"; },
+    (n) => { n.constraints = {}; }, (n) => { n.boundVariables.width = { id: "width" }; },
+  ]) {
+    const h = await vectorFixture();
+    change(h.targets[2]);
+    const r = await h.run();
+    assert.equal(r.failed?.nodeId, h.ids[2], change.toString());
+    assert.deepEqual(r.unattemptedNodeIds, h.ids);
+    assert.equal(h.imports, 0);
+    assert.equal(h.undo, 0);
+  }
+});
+
+test("a bad later reduction, drift or unavailable network API leaves every vector untouched", async () => {
+  for (const change of [
+    (h) => { h.items[1].bounds = "match"; }, (h) => { h.targets[1].setVectorNetworkAsync = null; },
+    (h) => { h.noOutline = true; }, (h) => { h.onOutline = (node) => { node.type = "GROUP"; }; },
+    (h) => { h.onOutline = (node) => { node.paths.push(node.paths[0]); }; },
+    (h) => { h.afterWrite = (n, tmp) => { if (tmp && n.width === 55) n.x++; }; },
+    ...[
+      (n, frame) => { frame.children.push({ id: "extra", remove() { this.removed = true; } }); },
+      (n) => { n.matrix = [[0, 1, 0], [-1, 0, 0]]; }, (n) => { n.fills[0].type = "IMAGE"; },
+      (n) => { n.paths[0].data = "M0 NaNL10 10Z"; }, (n) => { n.height = Infinity; },
+      (n) => { n.fillGeometry = []; }, (n) => { n.vectorNetwork.segments[0].end = 2; },
+      (n) => { for (const vertex of n.vectorNetwork.vertices) vertex.y = vertex.x; },
+      (n) => { n.vectorNetwork.segments[0].end = 10; }, (n) => { n.vectorNetwork.vertices[0].y = NaN; },
+      (n) => { n.vectorNetwork.regions[0].fills = [{ type: "GRADIENT_LINEAR" }]; },
+    ].map((bad) => (h) => { h.onImport = (n, frame, i) => { if (i === 2) bad(n, frame); }; }),
+  ]) {
+    const h = await vectorFixture();
+    change(h);
+    const result = await h.run();
+    assert.equal(result.failed?.phase, "import", change.toString());
+    assert.deepEqual(result.unattemptedNodeIds, h.ids);
+    assert.deepEqual(result.uncertainTemporaryNodeIds, []);
+    assert.ok(h.temporary.every((node) => node.removed));
+    assert.deepEqual(h.writes, []);
+    assert.equal(h.undo, 0);
+  }
+});
+
+test("vector replacement reports exact surviving synthetic IDs and never writes through an unverified cleanup", async () => {
+  for (const kind of ["child", "outline", "probe", "frame"]) {
+    const h = await vectorFixture();
+    h.onImport = (child, frame) => {
+      child.keep = kind === "child";
+      frame.keep = kind === "frame";
+    };
+    h.onOutline = (node) => { node.keep = kind === "outline"; };
+    h.afterWrite = (n, tmp) => { if (tmp && kind === "probe") n.keep = true; };
+    const result = await h.run();
+    assert.match(result.failed.error, /cleanup/);
+    const remaining = h.temporary.filter((n) => !n.removed).map((n) => n.id);
+    assert.ok(remaining.length);
+    assert.deepEqual(result.uncertainTemporaryNodeIds, remaining);
+    assert.deepEqual(result.uncertainNodeIds, []);
+    assert.deepEqual(result.unattemptedNodeIds, h.ids);
+    assert.deepEqual(h.writes, []);
+  }
+});
+
+test("vector replacement rechecks page, file, session and the whole snapshot after staging", async () => {
+  for (const drift of [
+    (h) => { h.figma.fileKey = "different"; }, (h) => { h.pageChanged(); },
+    (h) => { h.figma.currentPage = { id: "7:1" }; }, (h) => { h.targets[2].parent.remote = true; },
+    (h) => { h.targets[2].x++; }, (h) => { h.targets[2].fills[0].boundVariables.color.id = "new"; },
+    (h) => { h.targets[2].paths[0].data = "M0 0L40 0L0 40Z"; }, () => { throw Error("Lost session"); },
+  ]) {
+    const h = await vectorFixture();
+    const result = await h.run(async () => { if (h.imports === 3) drift(h); });
+    assert.equal(result.ok, false);
+    assert.equal(result.failed.phase, "preflight");
+    assert.ok(h.temporary.every((node) => node.removed));
+    assert.deepEqual(result.unattemptedNodeIds, h.ids);
+    assert.deepEqual(h.writes, []);
+  }
+});
+
+test("vector replacement stops on a stale next target after a verified write", async () => {
+  const h = await vectorFixture();
+  const r = await h.run(async () => { if (h.writes.length) h.targets[1].locked = true; });
+  assert.deepEqual(r.completed.map((entry) => entry.nodeId), [h.ids[0]]);
+  assert.equal(r.failed.nodeId, h.ids[1]);
+  assert.deepEqual(r.uncertainNodeIds, []);
+  assert.deepEqual(r.unattemptedNodeIds, h.ids.slice(1));
+  assert.equal(h.undo, 1);
+});
+
+test("vector replacement keeps verified IDs, marks the attempted setter uncertain and stops without replay", async () => {
+  for (const damage of [
+    () => { throw Error("Rejected after mutation"); }, (n) => { n.name = "unexpected"; },
+    (n) => { n.x++; }, (n) => { n.width++; }, (n) => { n.paths[0].windingRule = "EVENODD"; },
+    (n) => { n.constraints.vertical = "MIN"; }, (n) => { n.fills[0].color.r = 1; },
+    (n) => { n.fills[0].boundVariables.color.id = "wrong"; }, (n) => { n.boundVariables = {}; },
+    (n) => { n.removed = true; }, (n, h) => h.pageChanged(),
+  ]) {
+    const h = await vectorFixture();
+    h.afterWrite = (n) => { if (n === h.targets[1]) damage(n, h); };
+    h.figma.commitUndo = () => { throw Error("undo unavailable"); };
+    const r = await h.run();
+    assert.equal(r.ok, false);
+    assert.equal(r.failed.phase, "write");
+    assert.deepEqual(r.completed.map((entry) => entry.nodeId), [h.ids[0]]);
+    assert.deepEqual(r.uncertainNodeIds, [h.ids[1]]);
+    assert.deepEqual(r.unattemptedNodeIds, [h.ids[2]]);
+    assert.match(r.undoWarning, /undo unavailable/);
+    assert.deepEqual(h.writes.map(([id]) => id), h.ids.slice(0, 2));
+  }
+  const h = await vectorFixture();
+  h.targets[0].ignoreWrite = true;
+  const unchanged = await h.run();
+  assert.deepEqual(unchanged.uncertainNodeIds, [h.ids[0]]);
+  assert.equal(h.writes.length, 1);
+});
+
+test("vector imports report unreturned native creations without assuming ownership of unrelated nodes", async () => {
+  const h = await vectorFixture();
+  h.onImport = (_n, _frame, i) => { if (i === 2) throw Error("Native failure before return"); };
+  const result = await h.run();
+  assert.match(result.failed.error, /cleanup.*Native failure/);
+  assert.deepEqual(result.uncertainTemporaryNodeIds, h.temporary.slice(-2).map((n) => n.id));
+  assert.ok(h.temporary.slice(-2).every((n) => !n.removed));
+  assert.deepEqual(result.unattemptedNodeIds, h.ids);
+  assert.deepEqual(h.writes, []);
 });

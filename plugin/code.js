@@ -13,7 +13,7 @@ const mutatingCommands = new Set([
   "createComponentInstance", "applyDesignStyle",
   "createVariables", "bindVariables", "createTextStyles", "createEffectStyles", "createPaintStyles", "applyStyles",
   "createComponents", "combineAsVariants", "componentProperties", "createPage", "setLayout", "setDescription", "importSvgFiles",
-  "setInstanceProperties", "unbindVariables", "runBatch", ...designEdits,
+  "setInstanceProperties", "unbindVariables", "runBatch", "replaceVectorShapes", ...designEdits,
 ]);
 
 function postPanelMessage(message) {
@@ -107,6 +107,7 @@ function actionSummary({ name, label }, ok, result) {
     case "bindVariables": return count("Bound", result.boundCount, "field");
     case "unbindVariables": return count("Unbound", result.unboundCount, "field");
     case "importSvgFiles": return count("Imported", result.importedCount, "SVG file");
+    case "replaceVectorShapes": return count("Verified", result.completed, "vector");
     case "createComponents": return count("Created", result.createdNodeIds, "component");
     case "combineAsVariants": return count("Combined", result.variants, "variant");
     case "setInstanceProperties": return count("Updated", result.updatedCount, "instance");
@@ -168,7 +169,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1", "reconnect-diagnostics-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1", "reconnect-diagnostics-v1", "vector-replacement-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -194,11 +195,11 @@ function isReplacementError(error) {
   return error?.status === 409 && /session (?:was )?replaced|newer figma plugin connection/i.test(errorMessage(error));
 }
 
-async function postHeartbeat(sessionId) {
+async function postHeartbeat(sessionId, vectorCommandId) {
   return bridgeRequest("/v1/heartbeat", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ sessionId, info: bridgeContext() }),
+    body: JSON.stringify({ sessionId, vectorCommandId, info: bridgeContext() }),
   });
 }
 
@@ -212,9 +213,10 @@ async function postOperationProgress(sessionId, command, progress) {
 
 async function executeWithHeartbeat(sessionId, command) {
   let heartbeatError = null;
-  const heartbeat = () => postHeartbeat(sessionId).catch((error) => { heartbeatError = error; });
+  const vectorCommandId = command.name === "replaceVectorShapes" ? command.id : undefined;
+  const heartbeat = () => postHeartbeat(sessionId, vectorCommandId).catch((error) => { heartbeatError = error; });
   // Require a positive session check before the first native action.
-  await postHeartbeat(sessionId);
+  await postHeartbeat(sessionId, vectorCommandId);
   const timer = setInterval(heartbeat, 10_000);
   try {
     const reportProgress = async (progress) => {
@@ -226,13 +228,12 @@ async function executeWithHeartbeat(sessionId, command) {
         if (isReplacementError(error)) throw error;
       }
     };
-    const result = command.name === "runBatch"
-      ? await runBatch(command.input, async () => {
-          // Only one plugin owns the queue. Verify it still owns this session before each action.
-          await postHeartbeat(sessionId);
-          if (isReplacementError(heartbeatError)) throw heartbeatError;
-        })
-      : await execute(command.name, command.input, reportProgress);
+    const verifyOwner = async () => {
+      await postHeartbeat(sessionId, vectorCommandId);
+      if (isReplacementError(heartbeatError)) throw heartbeatError;
+    };
+    const result = await execute(command.name, command.input, reportProgress,
+      ["runBatch", "replaceVectorShapes"].includes(command.name) ? verifyOwner : undefined);
     if (isReplacementError(heartbeatError)) throw heartbeatError;
     return result;
   } finally {
@@ -242,13 +243,15 @@ async function executeWithHeartbeat(sessionId, command) {
 
 function commitCommandUndo(name, result) {
   if (!mutatingCommands.has(name)) return;
+  if (name === "replaceVectorShapes" && !result.uncertainNodeIds.length && !result.uncertainTemporaryNodeIds.length &&
+      result.completed.every((entry) => entry.method === "unchanged")) return;
   if (designEdits.has(name) && !result.mutatedNodeIds.length) return;
   if (name === "runBatch" && !result.failed?.mayHaveChangedCanvas &&
       result.completed.every((step) => !step.createdNodeIds.length && !step.mutatedNodeIds.length)) return;
   try {
     figma.commitUndo();
   } catch (error) {
-    if (name !== "runBatch" && name !== "createComponents" && name !== "setInstanceProperties" && !designEdits.has(name)) throw error;
+    if (name !== "runBatch" && name !== "replaceVectorShapes" && name !== "createComponents" && name !== "setInstanceProperties" && !designEdits.has(name)) throw error;
     // The native actions have already run. Preserve their IDs and original status.
     const message = errorMessage(error);
     result.undoWarning = `Figma could not confirm the undo boundary: ${name === "runBatch" ? message : message.slice(0, 500)}. Inspect page ${result.pageId ?? figma.currentPage.id} before repeating any edits.`;
@@ -286,6 +289,9 @@ async function startBridge() {
         const startedAt = Date.now();
         bridgeActivity(message.command, "start");
         try {
+          if (message.command.name === "replaceVectorShapes" && !connected?.capabilities?.includes("vector-replacement-v1")) {
+            throw new Error("Owner lacks vector-replacement-v1. No vector edits ran.");
+          }
           result = await executeWithHeartbeat(sessionId, message.command);
           commitCommandUndo(message.command.name, result);
         } catch (error) {
@@ -3860,6 +3866,405 @@ function importSvgFiles(input, batch = false) {
   return { createdNodeIds: created.map((node) => node.id), importedCount: created.length, files: results };
 }
 
+// ---- In-place vector replacement ------------------------------------------
+
+// The owner has screened the local files. Admit a deliberately small subset
+// before native parsing too: no CSS, transforms, references or ignored siblings.
+function checkVectorPath(data, stroke, native) {
+  const fail = () => { throw new Error("Expected one finite, single-contour vector path (closed for a fill)."); };
+  if (typeof data !== "string" || data.length > 2 * 1024 * 1024) fail();
+  const sizes = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7 };
+  const token = /[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[\s,]+/y;
+  let end = 0, command, count = 0, points = 0;
+  const finish = () => {
+    if (!command || !count || count % sizes[command]) fail();
+    points += count / sizes[command];
+  };
+  let part;
+  while ((part = token.exec(data))) {
+    if (part.index !== end) fail();
+    end = token.lastIndex;
+    if (/^[\s,]/.test(part[0])) continue;
+    if (/^[a-zA-Z]/.test(part[0])) {
+      if (command === "Z" || (native && !/^[MLCQZ]$/.test(part[0]))) fail();
+      if (command) finish();
+      command = part[0].toUpperCase();
+      if ((points === 0) !== (command === "M") || (!sizes[command] && command !== "Z")) fail();
+      count = 0;
+    } else {
+      if (!command || command === "Z" || Math.abs(Number(part[0])) > 100_000) fail();
+      if (command === "A" && ([3, 4].includes(count % 7) ? !/^[01]$/.test(part[0]) : count % 7 < 2 && Number(part[0]) < 0)) fail();
+      count++;
+    }
+  }
+  if (command !== "Z") {
+    if (!stroke) fail();
+    finish();
+  }
+  if (end !== data.length || points < 2 || points > 10_000) fail();
+}
+
+function checkReplacementSvg({ svg, outlineStroke }) {
+  const markup = svg.trim().replace(/^<\?xml\s+[^<>?]*\?>\s*/, "");
+  const tags = /^<svg([^<>]*)>\s*<path([^<>]*?)(?:\/>|>\s*<\/path\s*>)\s*<\/svg\s*>$/.exec(markup);
+  if (!tags) throw new Error("SVG must reduce to one VECTOR. Supply one direct <path> without groups, transforms, masks or other elements.");
+  const paint = ["fill", "stroke", "fill-rule", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "id"];
+  function attributes(source, allowed) {
+    const attrs = {};
+    const attr = /\s+([\w-]+)\s*=\s*(?:"([^"&<>]*)"|'([^'&<>]*)')/y;
+    let end = 0, match;
+    while ((match = attr.exec(source))) {
+      const key = match[1];
+      const value = (match[2] ?? match[3]).trim();
+      if (match.index !== end || !allowed.includes(key) || key in attrs || !value || /url\s*\(|[\\{};]/i.test(value)) {
+        throw new Error("Unsupported or repeated SVG attribute. Supply one plain path without transforms or references.");
+      }
+      attrs[key] = value;
+      end = attr.lastIndex;
+    }
+    if (source.slice(end).trim()) throw new Error("Invalid attributes on the SVG or path.");
+    return attrs;
+  }
+  const root = attributes(tags[1], [...paint, "xmlns", "width", "height", "viewBox", "version"]);
+  const path = attributes(tags[2], [...paint, "d"]);
+  if (root.xmlns && root.xmlns !== "http://www.w3.org/2000/svg") throw new Error("Unsupported SVG namespace.");
+  const view = root.viewBox?.split(/[\s,]+/).map(Number);
+  if (view && (view.length !== 4 || view.some((n) => !Number.isFinite(n) || Math.abs(n) > 100_000))) throw new Error("Invalid SVG viewBox.");
+  for (const [index, key] of ["width", "height"].entries()) {
+    const length = root[key] ? Number(root[key].replace(/px$/, "")) : view?.[index + 2];
+    if (!(length > 0 && length <= 10_000) || (view && length !== view[index + 2])) {
+      throw new Error("Use positive SVG dimensions up to 10000 px and a matching viewBox. Scaling is unsupported.");
+    }
+  }
+  const fill = path.fill ?? root.fill ?? "black";
+  const stroke = path.stroke ?? root.stroke ?? "none";
+  const solid = (color) => /^(?:#[\da-f]{3}(?:[\da-f]{3})?|black|white|currentColor)$/i.test(color);
+  if (outlineStroke ? fill !== "none" || !solid(stroke) : !solid(fill) || stroke !== "none") {
+    throw new Error("Use one solid fill without a stroke, or set outlineStroke for one solid stroke with fill=none. Use a hex colour.");
+  }
+  const weight = Number(path["stroke-width"] ?? root["stroke-width"] ?? 1);
+  if (!(weight > 0 && weight <= 10_000)) throw new Error("Invalid stroke width.");
+  checkVectorPath(path.d, outlineStroke, false);
+}
+
+function translationOnly(node) {
+  const { x, y, relativeTransform } = node;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !sameDesignValue(relativeTransform, [[1, 0, x], [0, 1, y]])) {
+    throw new Error("Only unrotated, translation-only vectors and containers are supported.");
+  }
+}
+
+function sameVectorSize(a, b) {
+  return Math.abs(a.width - b.width) <= 0.001 && Math.abs(a.height - b.height) <= 0.001;
+}
+
+function vectorGeometry(node, stroke = false) {
+  if (node?.type !== "VECTOR" || node.removed || node.isMask || node.visible === false || (node.cornerRadius ?? 0) !== 0) {
+    throw new Error("Expected one visible VECTOR without a mask or corner treatment.");
+  }
+  translationOnly(node);
+  const { x, y, width, height, vectorPaths: paths } = node;
+  if (![width, height].every((n) => Number.isFinite(n) && n >= 0 && n <= 10_000) ||
+      !(stroke ? width || height : width && height)) throw new Error("Empty or unsafe vector bounds.");
+  if (!Array.isArray(paths) || paths.length !== 1 ||
+      !(stroke ? ["NONE", "NONZERO", "EVENODD"] : ["NONZERO", "EVENODD"]).includes(paths[0].windingRule)) {
+    throw new Error("Expected one VECTOR with one usable path. Split or simplify compound artwork first.");
+  }
+  checkVectorPath(paths[0].data, stroke, true);
+  return { box: { x, y, width, height }, paths: [{ windingRule: paths[0].windingRule, data: paths[0].data }] };
+}
+
+function checkVectorPaint(node, stroke = false) {
+  if (!stroke && node.fillGeometry?.length === 0) throw new Error("Empty vector fill geometry.");
+  const paints = stroke ? node.strokes : node.fills;
+  const other = stroke ? node.fills : node.strokes;
+  if (!Array.isArray(paints) || paints.length !== 1 || paints[0].type !== "SOLID" || paints[0].visible === false ||
+      !["r", "g", "b"].every((key) => Number.isFinite(paints[0].color?.[key])) ||
+      !((paints[0].opacity ?? 1) > 0) || !Array.isArray(other) || other.length ||
+      (stroke && !(Number.isFinite(node.strokeWeight) && node.strokeWeight > 0))) {
+    throw new Error(stroke ? "Outlining needs one visible solid stroke and no fill." : "Expected one visible solid fill and no strokes or mixed paints.");
+  }
+}
+
+// Never transfer a source region's paint, style ID or vertex styling to a main.
+function vectorNetworkGeometry(node) {
+  const { vertices, segments, regions = [] } = node.vectorNetwork;
+  const point = ({ x, y }) => {
+    if (![x, y].every((v) => Number.isFinite(v) && Math.abs(v) <= 100_000)) throw new Error("Invalid network coordinates.");
+    return { x, y };
+  };
+  const validIndex = (i, list) => Number.isSafeInteger(i) && i >= 0 && i < list.length;
+  if (!Array.isArray(vertices) || !Array.isArray(segments) || !vertices.length || vertices.length !== segments.length || vertices.length > 10_000 ||
+      !Array.isArray(regions) || regions.length > 1) throw new Error("Expected one bounded vector network.");
+  // A single closed contour is a connected cycle. Also check networks
+  // without explicit regions, where Figma fills all enclosed space.
+  const edges = vertices.map(() => []);
+  for (const { start, end } of segments) {
+    if (!validIndex(start, vertices) || !validIndex(end, vertices)) throw new Error("Invalid vector segment.");
+    edges[start].push(end);
+    edges[end].push(start);
+  }
+  const connected = new Set([0]);
+  for (const index of connected) for (const next of edges[index]) connected.add(next);
+  if (connected.size !== vertices.length || edges.some((list) => list.length !== 2)) {
+    throw new Error("Expected one closed vector contour without branches or gaps.");
+  }
+  // A diagonal line closed back on itself can have positive width and
+  // height. Include curve handles so a loop with collinear anchors still works.
+  let axis, hasArea = false;
+  function direction(x, y) {
+    if (x === 0 && y === 0) return;
+    if (!axis) axis = { x, y };
+    else if (axis.x * y !== axis.y * x) hasArea = true;
+  }
+  for (const vertex of vertices) direction(vertex.x - vertices[0].x, vertex.y - vertices[0].y);
+  for (const { tangentStart, tangentEnd } of segments) {
+    if (tangentStart) direction(tangentStart.x, tangentStart.y);
+    if (tangentEnd) direction(tangentEnd.x, tangentEnd.y);
+  }
+  if (!hasArea) throw new Error("Collinear vector geometry cannot produce a fill.");
+  return {
+    vertices: vertices.map(point),
+    segments: segments.map(({ start, end, tangentStart, tangentEnd }) => ({
+      start, end, ...(tangentStart && { tangentStart: point(tangentStart) }), ...(tangentEnd && { tangentEnd: point(tangentEnd) }),
+    })),
+    regions: regions.map(({ windingRule, loops, fills, fillStyleId }) => {
+      if ((fills !== undefined && !sameDesignValue(fills, node.fills)) || fillStyleId ||
+          !["NONZERO", "EVENODD"].includes(windingRule) || loops.length !== 1 || loops[0].length !== segments.length ||
+          new Set(loops[0]).size !== segments.length || loops[0].some((i) => !validIndex(i, segments))) {
+        throw new Error("Compound paths and independently painted vector regions are unsupported.");
+      }
+      return { windingRule, loops: [loops[0].slice()] };
+    }),
+  };
+}
+
+function replacementTarget(node, item, pageId) {
+  checkDesignNode(node, item.nodeId, pageId);
+  const geometry = vectorGeometry(node);
+  if (item.expectedName !== undefined && node.name !== item.expectedName) throw new Error("Vector no longer has the expected name.");
+  if (node.locked || node.remote || (parentAutoLayout(node) && node.layoutPositioning !== "ABSOLUTE")) {
+    throw new Error("Locked, library and in-flow auto-layout vectors are protected.");
+  }
+  const ancestors = [];
+  for (let parent = node.parent; parent.type !== "PAGE"; parent = parent.parent) {
+    if (!["FRAME", "COMPONENT", "COMPONENT_SET", "SECTION"].includes(parent.type) || parent.locked || parent.remote ||
+        (["COMPONENT", "COMPONENT_SET"].includes(parent.type) && parent.remote !== false)) {
+      throw new Error("Use a free-positioned local vector outside instances, libraries, groups, slots and protected containers.");
+    }
+    translationOnly(parent);
+    ancestors.push(parent.id);
+  }
+  checkVectorPaint(node);
+  vectorNetworkGeometry(node);
+  if (node.fillStyleId === figma.mixed || node.boundVariables?.width || node.boundVariables?.height) {
+    throw new Error("Mixed styles and variable-bound dimensions are unsupported.");
+  }
+  // Own immutable copies even if the host returns a mutable paint array.
+  const preserved = JSON.parse(JSON.stringify({
+    id: node.id, name: node.name, ancestors, constraints: constraintSnapshot(node),
+    fills: node.fills, strokes: node.strokes, fillStyleId: node.fillStyleId, strokeStyleId: node.strokeStyleId,
+    boundVariables: node.boundVariables, x: node.x, y: node.y, layoutPositioning: node.layoutPositioning,
+  }));
+  return { ...geometry, preserved };
+}
+
+function writeVectorGeometry(node, plan) {
+  if (plan.method === "setVectorNetworkAsync") return node.setVectorNetworkAsync(plan.network);
+  node.vectorPaths = plan.paths;
+}
+
+function verifyVectorGeometry(actual, expected, origin) {
+  if (!sameDesignValue(actual.paths, expected.paths) || !sameVectorSize(actual.box, expected.box) ||
+      actual.box.x !== origin.x || actual.box.y !== origin.y) {
+    throw new Error("Native path, position or size drifted. Inspect the artwork and bounds.");
+  }
+}
+
+// Track the full import tree (even rejected children), the separate outline
+// and the rehearsal vector. Never infer ownership from selection or a name.
+async function prepareVectorShape(plan, checkContext, uncertain) {
+  const { item, before, node } = plan;
+  const page = figma.currentPage;
+  const existing = new Set(page.children.map((child) => child.id));
+  const observed = new Map();
+  const roots = [];
+  function observeTree(root) {
+    const pending = [root];
+    while (pending.length) {
+      const child = pending.pop();
+      observed.set(child.id, child);
+      if ("children" in child) for (const nested of child.children) pending.push(nested);
+    }
+  }
+  function create(make) {
+    try {
+      const root = make();
+      if (!root || existing.has(root.id) || (root.parent?.id !== page.id && !observed.has(root.parent?.id)) || observed.has(root.id)) {
+        throw new Error("Expected a new temporary SVG, outline or rehearsal node.");
+      }
+      roots.push(root);
+      observeTree(root);
+      return root;
+    } catch (error) {
+      // A synchronous native call can throw before handing back a handle.
+      // Report unexplained additions, but never infer permission to delete them.
+      for (const child of page.children) if (!existing.has(child.id)) observeTree(child);
+      throw error;
+    }
+  }
+  let cause;
+  try {
+    const frame = create(() => figma.createNodeFromSvg(item.svg));
+    if (frame.type !== "FRAME" || frame.children.length !== 1 || frame.children[0].type !== "VECTOR" ||
+        frame.fills?.length || frame.strokes?.length || frame.effects?.length || frame.isMask) {
+      throw new Error("SVG must reduce to one VECTOR in a plain frame. Simplify the file before retrying.");
+    }
+    translationOnly(frame);
+    let source = frame.children[0];
+    if (item.outlineStroke) {
+      vectorGeometry(source, true);
+      checkVectorPaint(source, true);
+      source = create(() => source.outlineStroke());
+    }
+    const { box, paths } = vectorGeometry(source);
+    checkVectorPaint(source);
+    const network = vectorNetworkGeometry(source);
+    const matches = sameVectorSize(box, before.box);
+    if (!matches && item.bounds !== "intrinsic") {
+      throw new Error("Tight SVG bounds differ from the target. Use bounds=intrinsic only to adopt the native size at the original x/y.");
+    }
+    const method = matches && sameDesignValue(before.paths, paths) ? "unchanged"
+      : matches || item.outlineStroke ? "vectorPaths" : "setVectorNetworkAsync";
+    Object.assign(plan, { box, paths, method, network });
+    if (method === "unchanged") return;
+    if (method === "setVectorNetworkAsync" && typeof node.setVectorNetworkAsync !== "function") {
+      throw new Error("Figma cannot write this vector network.");
+    }
+
+    // Figma normalises vector coordinates. Prove this exact round trip on a
+    // disposable VECTOR first, without cloning a real layer or resizing it.
+    checkContext();
+    const probe = create(() => figma.createVector());
+    probe.vectorPaths = before.paths;
+    probe.x = before.box.x;
+    probe.y = before.box.y;
+    verifyVectorGeometry(vectorGeometry(probe), before, before.box);
+    await writeVectorGeometry(probe, plan);
+    verifyVectorGeometry(vectorGeometry(probe), plan, before.box);
+  } catch (error) {
+    cause = error;
+    throw error;
+  } finally {
+    for (const root of roots.reverse()) {
+      try { if (!root.removed) root.remove(); } catch (_) { /* Verify each ID below even after an exception. */ }
+    }
+    for (const [id, entry] of observed) {
+      try {
+        if (entry.removed === true && await figma.getNodeByIdAsync(id) === null) continue;
+      } catch (_) { /* Absence cannot be established. */ }
+      uncertain.push(id);
+    }
+    if (uncertain.length) throw new Error("Temporary vector cleanup could not be verified. Inspect uncertainTemporaryNodeIds. " +
+      (cause ? errorMessage(cause) : ""));
+  }
+}
+
+async function replaceVectorShapes(input, verifyOwner) {
+  requireDesignFields(input, ["pageId", "items", "fileKey"]);
+  const { pageId, items, fileKey } = input;
+  if (!designId(pageId) || !(fileKey === null || designId(fileKey, 300)) ||
+      !Array.isArray(items) || !items.length || items.length > 12 || typeof verifyOwner !== "function") {
+    throw new Error("Use a confirmed Design session, page and 1–12 vector targets.");
+  }
+  const ids = items.map((item) => item.nodeId);
+  if (!ids.every((id) => designId(id)) || new Set(ids).size !== ids.length) throw new Error("Expected unique explicit vector IDs.");
+  const generation = bridgeGeneration;
+  let changedPage = false;
+  const noteChange = () => { changedPage = true; };
+  function checkContext() {
+    if (changedPage || figma.editorType !== "figma" || figma.currentPage.id !== pageId ||
+        (figma.fileKey ?? null) !== fileKey || bridgeGeneration !== generation) {
+      throw new Error("The document, page or bridge connection changed. Inspect the original page before continuing.");
+    }
+  }
+  const plans = [];
+  const completed = [], uncertainTemporaryNodeIds = [];
+  const result = { pageId, completed, uncertainTemporaryNodeIds };
+  let nodeId = ids[0], phase = "preflight";
+  function recheck(plan) {
+    nodeId = plan.item.nodeId;
+    checkContext();
+    if (!sameDesignValue(replacementTarget(plan.node, plan.item, pageId), plan.before)) {
+      throw new Error("Target content, parent or placement changed after preflight.");
+    }
+  }
+  figma.on("currentpagechange", noteChange);
+  try {
+    checkContext();
+    let total = 0;
+    for (const item of items) {
+      nodeId = item.nodeId;
+      const fields = ["nodeId", "svg", "bounds", "outlineStroke"];
+      if (item.expectedName !== undefined) fields.push("expectedName");
+      requireDesignFields(item, fields);
+      if (typeof item.svg !== "string" || typeof item.outlineStroke !== "boolean" || !["match", "intrinsic"].includes(item.bounds) ||
+          (item.expectedName !== undefined && (typeof item.expectedName !== "string" || item.expectedName.length > 1000))) {
+        throw new Error("Invalid vector replacement input.");
+      }
+      const bytes = utf8Length(item.svg);
+      if (bytes > 2 * 1024 * 1024 || (total += bytes) > 24 * 1024 * 1024) throw new Error("SVG byte limit exceeded.");
+      checkReplacementSvg(item);
+    }
+    for (const item of items) {
+      nodeId = item.nodeId;
+      const node = await figma.getNodeByIdAsync(nodeId);
+      checkContext();
+      plans.push({ item, node, before: replacementTarget(node, item, pageId) });
+    }
+    await verifyOwner();
+    for (const plan of plans) recheck(plan);
+    phase = "import";
+    for (const plan of plans) {
+      nodeId = plan.item.nodeId;
+      checkContext();
+      await prepareVectorShape(plan, checkContext, uncertainTemporaryNodeIds);
+    }
+    // No synthetic node may survive this barrier. Revalidate the entire list
+    // after asynchronous staging, then each target immediately before its turn.
+    for (const [index, plan] of plans.entries()) {
+      const { item, node, before, method } = plan;
+      phase = "preflight";
+      nodeId = item.nodeId;
+      await verifyOwner();
+      if (index === 0) for (const candidate of plans) recheck(candidate);
+      recheck(plan);
+      let after = before;
+      if (method !== "unchanged") {
+        phase = "write";
+        await writeVectorGeometry(node, plan);
+        const actual = await figma.getNodeByIdAsync(nodeId);
+        checkContext();
+        after = replacementTarget(actual, item, pageId);
+        verifyVectorGeometry(after, plan, before.box);
+        if (!sameDesignValue(after.preserved, before.preserved)) {
+          throw new Error("Identity, placement, constraints, paint or binding readback changed.");
+        }
+      }
+      completed.push({ nodeId, name: before.preserved.name, outlined: item.outlineStroke, method, before: before.box, after: after.box });
+    }
+    return { ...result, ok: true, uncertainNodeIds: [], unattemptedNodeIds: [] };
+  } catch (error) {
+    // A setter can reject after changing the node. Do not reassign paints,
+    // reconstruct overrides or replay any completed write.
+    const uncertainNodeIds = phase === "write" ? [nodeId] : [];
+    return { ...result, ok: false, failed: { nodeId, phase, error: errorMessage(error).slice(0, 500) || "Vector replacement failed." },
+      uncertainNodeIds, unattemptedNodeIds: ids.slice(completed.length + uncertainNodeIds.length) };
+  } finally {
+    figma.off("currentpagechange", noteChange);
+  }
+}
+
 // ---- Descriptions ----------------------------------------------------------
 
 async function describeTarget(id) {
@@ -4303,7 +4708,8 @@ async function runBatch({ pageId, steps, extendedSources }, verifyOwner = async 
 }
 
 async function execute(name, input, reportProgress = async () => {}, checkContext) {
-  if (name === "runBatch") return runBatch(input);
+  if (name === "runBatch") return runBatch(input, checkContext);
+  if (name === "replaceVectorShapes") return replaceVectorShapes(input, checkContext);
   if (name === "getSelection") {
     return { page: { id: figma.currentPage.id, name: figma.currentPage.name }, selection: figma.currentPage.selection.map(serializeNode) };
   }

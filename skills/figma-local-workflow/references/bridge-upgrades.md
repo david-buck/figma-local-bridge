@@ -20,6 +20,7 @@ Match the owner, client and bundle path before proposing any restart. Let active
 | Read-only component definitions | `read-properties-v1` |
 | Standalone write summaries | `compact-writes-v1` |
 | Final layer index | `layer-index-v1` |
+| [In-place vector shapes](components.md#replace-vector-shapes) | `vector-replacement-v1` and matching versions |
 | Structural previews and loss guards | `structure-warnings-v1` |
 | Basic, compact and larger [batches](batches.md) | `ordered-batch-v1`, `ordered-batch-v2`, `ordered-batch-v3` respectively |
 | Extended ordered actions and component sources | `ordered-batch-edits-v1` |

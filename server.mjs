@@ -2,7 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import { lookup } from "node:dns/promises";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
@@ -22,7 +22,7 @@ const operationHardTimeoutMs = 30 * 60_000;
 const bridgeVersion = "1.2.0";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
-const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1", "reconnect-diagnostics-v1"];
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1", "reconnect-diagnostics-v1", "vector-replacement-v1"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -177,7 +177,8 @@ function rejectSession(session, message, status = 409, rememberReplacement = fal
         ? `${reason} The ${kind} was not dispatched.`
         : pending.batchPageId ? `${reason} ${unknownBatchOutcome(pending.batchPageId)}`
         : `${reason} The dispatched edit outcome is unknown. Inspect node ${pending.designNodeId} before retrying.`));
-    } else pending.reject(new Error(queued
+    } else if (pending.vectorRecovery && !queued) pending.reject(new Error(`${reason} ${pending.vectorRecovery}`));
+    else pending.reject(new Error(queued
       ? `${reason} The command was not dispatched. No write was sent.`
       : `${reason} The command was dispatched. Its outcome is unknown. Inspect the affected state before retrying.`));
   }
@@ -452,13 +453,15 @@ function addSession(body) {
     if (recentReconnects.length > 8) recentReconnects.shift();
     rejectSession(prior, "The same Figma plugin reconnected.", 409, true, diagnostic);
   }
+  const info = cleanSessionInfo(body.info);
   const session = {
     sessionId: body.sessionId,
     clientId: body.clientId,
     batchContextId: randomUUID(),
     connectedAt: now,
     lastSeenAt: now,
-    info: cleanSessionInfo(body.info),
+    info,
+    initialFileKey: info.fileKey,
     queue: [],
     pending: new Map(),
     poll: null,
@@ -575,7 +578,7 @@ const bridge = http.createServer(async (request, response) => {
         return json(response, 409, { error: "This plugin session was replaced by a newer Figma connection." });
       }
       addSession(body);
-      return json(response, 200, { ok: true, capabilities: ["reconnect-diagnostics-v1"] });
+      return json(response, 200, { ok: true, capabilities: ["reconnect-diagnostics-v1", "vector-replacement-v1"] });
     }
 
     if (request.method === "GET" && url.pathname === "/v1/poll") {
@@ -618,6 +621,10 @@ const bridge = http.createServer(async (request, response) => {
       const session = getSession(body.sessionId);
       if (!session) return inactiveSession(response, body.sessionId);
       updateSession(session, body.info);
+      if (body.vectorCommandId !== undefined &&
+          (!session.pending.get(body.vectorCommandId)?.vectorRecovery || session.queue.some((entry) => entry.id === body.vectorCommandId))) {
+        return json(response, 409, { error: "Vector replacement is no longer active. Inspect the original page." });
+      }
       return json(response, 204);
     }
 
@@ -660,7 +667,8 @@ const bridge = http.createServer(async (request, response) => {
       } else if (body.ok) pending.resolve(body.result);
       else {
         const message = typeof body.error === "string" ? body.error : "The Figma plugin rejected the command.";
-        pending.reject(new Error(pending.batchPageId ? `${message} ${unknownBatchOutcome(pending.batchPageId)}` : message));
+        pending.reject(new Error(pending.batchPageId ? `${message} ${unknownBatchOutcome(pending.batchPageId)}`
+          : pending.vectorRecovery ? `${message} ${pending.vectorRecovery}` : message));
       }
       return json(response, 204);
     }
@@ -697,6 +705,7 @@ function designCapability(name, input) {
 // Independent opt-ins can occur together (including in a batch).
 function featureCapabilities(name, input) {
   const required = [];
+  if (name === "replaceVectorShapes") required.push("vector-replacement-v1");
   if (input?.index !== undefined && ["moveResizeReparent", "duplicateNode", "createComponentInstance",
       "createFrame", "createText", "createRectangle", "createEllipse", "importSvg", "placeLocalImage"].includes(name)) {
     required.push("layer-index-v1");
@@ -734,6 +743,10 @@ function unknownBatchOutcome(pageId) {
   return `Batch outcome is unknown. Inspect page ${pageId} to see what landed before retrying only missing edits.`;
 }
 
+function unknownVectorOutcome({ pageId, items }) {
+  return `Vector replacement outcome is unknown. Inspect page ${pageId} for temporary artwork and uncertain nodes ${items.map((item) => item.nodeId).join(", ")} before retrying.`;
+}
+
 function batchWrites(steps) {
   return steps.reduce((count, step) => count + (batchActions[step.action]?.writes(step.input) ?? 0), 0);
 }
@@ -750,6 +763,9 @@ function checkDesignPlugin(name, input, info) {
   for (const capability of [designCapability(name, input), ...featureCapabilities(name, input)]) {
     if (!capability || info?.capabilities?.includes(capability)) continue;
     throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks ${capability}. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
+  }
+  if (name === "replaceVectorShapes" && info?.pluginVersion !== bridgeVersion) {
+    throw new Error("Vector replacement requires matching MCP and Figma plugin versions. No command was sent.");
   }
   if (name === "runBatch" && needsBatchV3(input) && !info?.capabilities?.includes("ordered-batch-v3")) {
     throw new Error(`Larger batches require ordered-batch-v3 on the owner and plugin. ${smallBatchLimit(input)} No command was sent.`);
@@ -776,7 +792,21 @@ function sendLocalCommand(name, input, timeoutMs = 30_000) {
 
   const session = liveSessions[0];
   checkDesignPlugin(name, input, session.info);
-  if (name === "runBatch") {
+  if (name === "replaceVectorShapes") {
+    const { contextId, pageId, items } = vectorWireSchema.parse(input);
+    if (contextId !== session.batchContextId || pageId !== session.info.pageId ||
+        session.initialFileKey !== session.info.fileKey || session.info.editorType !== "figma") {
+      throw new Error("The Figma Design connection or page changed. Recheck figma_bridge_status. No command was sent.");
+    }
+    // Paths are never resolved on behalf of an HTTP caller. Screen proxy payloads again here.
+    let total = 0;
+    for (const { nodeId, svg } of items) {
+      const size = Buffer.byteLength(svg);
+      if (size > maxSvgFileBytes || (total += size) > maxSvgBatchBytes) throw new Error("SVG limit exceeded (2 MiB each, 24 MiB total).");
+      assertSafeSvg(svg, `SVG for ${nodeId}`);
+    }
+    input = { pageId, items, fileKey: session.info.fileKey ?? null };
+  } else if (name === "runBatch") {
     input = batchInputSchema.parse(input);
     if (input.contextId !== session.batchContextId || input.pageId !== session.info?.pageId) {
       throw new Error("The target Figma connection or page changed. Confirm bridge status and inspect the page before running a batch; no command was sent.");
@@ -791,6 +821,7 @@ function sendLocalCommand(name, input, timeoutMs = 30_000) {
   }
   const id = randomUUID();
   const command = { id, name, input };
+  const vectorRecovery = name === "replaceVectorShapes" ? unknownVectorOutcome(input) : undefined;
   const result = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       session.pending.delete(id);
@@ -799,10 +830,11 @@ function sendLocalCommand(name, input, timeoutMs = 30_000) {
       const outcome = queuedIndex !== -1
         ? "The command was not dispatched and has been removed from the queue. Confirm the bridge plugin is still open and connected."
         : name === "runBatch" ? `The batch was dispatched. ${unknownBatchOutcome(input.pageId)}`
+        : vectorRecovery ? `The command was dispatched. ${vectorRecovery}`
         : "The command was dispatched, so its outcome is unknown. Re-read the affected Figma state before retrying.";
       reject(new Error(`Figma did not respond within ${Math.round(timeoutMs / 1_000)} seconds. ${outcome}`));
     }, timeoutMs);
-    session.pending.set(id, { resolve, reject, timeout, designNodeId: designEditTarget(name, input), ...(name === "runBatch" ? { batchPageId: input.pageId } : {}) });
+    session.pending.set(id, { resolve, reject, timeout, vectorRecovery, designNodeId: designEditTarget(name, input), ...(name === "runBatch" ? { batchPageId: input.pageId } : {}) });
   });
   session.queue.push(command);
   completePoll(session);
@@ -904,6 +936,9 @@ async function sendCommand(name, input, timeoutMs = 30_000) {
     }, timeoutMs + 5_000);
     return response.result;
   } catch (error) {
+    if (name === "replaceVectorShapes" && !error.ownerRejected) {
+      throw new Error(`${error.message} ${unknownVectorOutcome(input)}`);
+    }
     if (name === "runBatch" && !error.ownerRejected) {
       throw new Error(`${error.message} ${unknownBatchOutcome(input.pageId)}`);
     }
@@ -981,6 +1016,9 @@ async function requireDesignOwner(name, input) {
     throw new Error(`Owner lacks ${capability}. ${limit}${ownerRestartHint(status.bridge)} No command was sent.`);
   };
   features.forEach(requireCapability);
+  if (name === "replaceVectorShapes" && (status.bridge.version !== bridgeVersion || !status.connected || !status.plugin)) {
+    throw new Error("Vector replacement needs a matching owner version and one connected plugin. Check figma_bridge_status. No command was sent.");
+  }
   if (design) requireCapability(design);
   if (name === "runBatch") {
     if (needsBatchV3(input)) requireCapability("ordered-batch-v3");
@@ -2699,6 +2737,94 @@ server.registerTool("figma_import_svg_files", {
   try {
     const files = await readSvgFiles(input.files);
     return output(await sendCommand("importSvgFiles", { files }, 120_000));
+  } catch (error) { return failure(error); }
+});
+
+// This is a standalone operation. Only the invoking MCP process can read a path.
+const vectorOptions = {
+  nodeId,
+  expectedName: z.string().max(1000).optional(),
+  bounds: z.enum(["match", "intrinsic"]).describe("Match the target size (default), or explicitly adopt the artwork's tight native size at the original x/y."),
+  outlineStroke: z.boolean().describe("Only for stroke-only input. Outline the temporary stroke before extracting geometry."),
+};
+function vectorRequest(item) {
+  return z.strictObject({
+    contextId: z.uuid().describe("Fresh plugin.batchContextId from figma_bridge_status."),
+    pageId: nodeId.describe("Confirmed plugin.pageId from the same status."),
+    items: z.array(z.strictObject(item)).min(1).max(12)
+      .refine((items) => new Set(items.map((entry) => entry.nodeId)).size === items.length, "Duplicate vector target."),
+  });
+}
+const vectorWireSchema = vectorRequest({ ...vectorOptions, svg: z.string().min(1).max(maxSvgFileBytes) });
+const vectorSize = z.number().positive().max(10_000);
+const vectorBox = z.strictObject({ x: z.number(), y: z.number(), width: vectorSize, height: vectorSize });
+const vectorReply = z.strictObject({
+  ok: z.boolean(), pageId: nodeId,
+  completed: z.array(z.strictObject({
+    nodeId, name: z.string(), outlined: z.boolean(), method: z.enum(["vectorPaths", "setVectorNetworkAsync", "unchanged"]),
+    before: vectorBox, after: vectorBox,
+  })).max(12),
+  failed: z.strictObject({ nodeId, phase: z.enum(["preflight", "import", "write"]), error: z.string().trim().min(1) }).optional(),
+  uncertainNodeIds: z.array(nodeId).max(1),
+  uncertainTemporaryNodeIds: z.array(nodeId),
+  unattemptedNodeIds: z.array(nodeId).max(12),
+  undoWarning: z.string().min(1).optional(),
+});
+
+function requireVectorResult(input, reply) {
+  const result = vectorReply.safeParse(reply).data;
+  const invalid = () => { throw new Error("Inconsistent Figma readback. " + unknownVectorOutcome(input)); };
+  if (!result || result.pageId !== input.pageId) invalid();
+  const { completed, failed, uncertainNodeIds, unattemptedNodeIds, uncertainTemporaryNodeIds: temporary } = result;
+  const ids = input.items.map((entry) => entry.nodeId);
+  const next = completed.length;
+  const attempted = next + uncertainNodeIds.length;
+  if (attempted + unattemptedNodeIds.length !== ids.length ||
+      unattemptedNodeIds.some((id, i) => id !== ids[attempted + i]) ||
+      temporary.some((id) => ids.includes(id)) || new Set(temporary).size !== temporary.length) invalid();
+  for (const [i, entry] of completed.entries()) {
+    const item = input.items[i];
+    const { before, after, method, outlined } = entry;
+    const sameSize = Math.abs(before.width - after.width) <= 0.001 && Math.abs(before.height - after.height) <= 0.001;
+    if (entry.nodeId !== item.nodeId || (item.expectedName !== undefined && item.expectedName !== entry.name) ||
+        item.outlineStroke !== outlined || before.x !== after.x || before.y !== after.y ||
+        (!sameSize && (item.bounds !== "intrinsic" || method === "unchanged")) ||
+        (method !== "unchanged" && method !== (sameSize || outlined ? "vectorPaths" : "setVectorNetworkAsync"))) invalid();
+  }
+  if (result.ok) {
+    if (failed || next !== ids.length || temporary.length) invalid();
+  } else {
+    if (!failed || !ids.includes(failed.nodeId) || next === ids.length) invalid();
+    if (failed.phase === "write") {
+      if (failed.nodeId !== ids[next] || uncertainNodeIds[0] !== ids[next] || temporary.length) invalid();
+    } else if (uncertainNodeIds.length || (next && failed.nodeId !== ids[next]) ||
+        (failed.phase === "import" ? next !== 0 : temporary.length)) invalid();
+  }
+  return result;
+}
+
+server.registerTool("figma_replace_vector_shapes", {
+  title: "Replace vector shapes in place from local SVGs",
+  description: "Requires vector-replacement-v1 on matching owner and plugin. Replace 1–12 verified local VECTOR geometries on the confirmed page. Use trusted absolute .svg paths only (2 MiB each, 24 MiB total). One simple filled path or outlineStroke=true for one unfilled stroke. Preserves original layer, paint, bindings, constraints and x/y. No scaling. Default bounds=match rejects size changes, intrinsic takes tight artwork size. Preflights the entire list. Inspect completed, uncertain and unattempted IDs after failure. Verify placed instance overrides separately.",
+  inputSchema: vectorRequest({
+    ...vectorOptions, bounds: vectorOptions.bounds.optional(), outlineStroke: vectorOptions.outlineStroke.optional(),
+    path: svgFileFields.path.refine((path) => isAbsolute(path) && /\.svg$/i.test(path), "Use an absolute local .svg path."),
+  }),
+}, async ({ contextId, pageId, items }) => {
+  try {
+    const prepared = { contextId, pageId, items: [] };
+    let total = 0;
+    for (const { path, nodeId, bounds = "match", outlineStroke = false, expectedName } of items) {
+      try {
+        const { svg, bytes } = await readSvgFile(await realpath(path));
+        if ((total += bytes) > maxSvgBatchBytes) throw new Error("SVG files exceed 24 MiB total.");
+        prepared.items.push({ nodeId, bounds, outlineStroke, expectedName, svg });
+      } catch (error) {
+        throw new Error(`SVG for ${nodeId}: ${error.message} No command was sent.`);
+      }
+    }
+    const result = requireVectorResult(prepared, await sendCommand("replaceVectorShapes", prepared, 120_000));
+    return result.ok ? output(result) : { ...output(result), isError: true };
   } catch (error) { return failure(error); }
 });
 

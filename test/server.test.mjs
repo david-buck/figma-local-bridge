@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { z } from "zod";
+import { vectors } from "./support/vector-fixtures.mjs";
 
 const onePixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
@@ -272,7 +274,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
     "figma_set_text_case", "figma_inspect_canvas_layout", "figma_create_section", "figma_rename_nodes",
     "figma_create_variables", "figma_bind_variables", "figma_create_text_styles", "figma_create_effect_styles", "figma_create_paint_styles", "figma_apply_styles",
     "figma_create_components", "figma_set_description", "figma_combine_as_variants", "figma_component_properties", "figma_create_page", "figma_set_layout",
-    "figma_import_svg", "figma_import_svg_files", "figma_set_constraints",
+    "figma_import_svg", "figma_import_svg_files", "figma_replace_vector_shapes", "figma_set_constraints",
     "figma_set_instance_properties", "figma_unbind_variables", "figma_get_component_keys", "figma_duplicate_node", "figma_query_page_nodes",
   ]) {
     assert.ok(toolNames.has(name), `${name} should be advertised`);
@@ -1044,7 +1046,7 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
 });
 
 // Execute the actual transport handlers with controlled timers and no listening socket.
-async function commandHarness() {
+async function commandHarness({ vector = false } = {}) {
   const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
   const session = { sessionId: "test", info: { capabilities: ["composition-image-audit-v2", "design-system-v1", "ordered-batch-v1"] }, queue: [], pending: new Map(), poll: null };
   const timers = new Map();
@@ -1075,6 +1077,15 @@ async function commandHarness() {
     json(response, status, body) { response.status = status; response.body = body; },
   };
   vm.createContext(sandbox);
+  if (vector) {
+    Object.assign(sandbox, { z, Buffer, bridgeVersion: "current", nodeId: z.string().min(1) });
+    vm.runInContext(source.slice(source.indexOf("const maxSvgFileBytes"), source.indexOf("async function readSvgFile(")) +
+      source.slice(source.indexOf("const vectorOptions ="), source.indexOf('server.registerTool("figma_replace_vector_shapes"')), sandbox);
+    session.batchContextId = randomUUID();
+    session.initialFileKey = "test-file";
+    Object.assign(session.info, { pageId: "0:1", pluginVersion: "current", editorType: "figma", fileKey: "test-file" });
+    session.info.capabilities.push("vector-replacement-v1");
+  }
   vm.runInContext(
     source.slice(source.indexOf("function rejectSession("), source.indexOf("function activeSessions(")) +
     source.slice(source.indexOf("function cleanOperations("), source.indexOf("function addSession(")) +
@@ -1082,6 +1093,7 @@ async function commandHarness() {
   );
   return {
     session,
+    readVectorResult: sandbox.requireVectorResult,
     send: (name = "mutate", input = {}) => sandbox.sendLocalCommand(name, input, 1_000),
     sendTracked: (options = {}) => sandbox.sendTrackedLocalCommand("composeFrame", { elements: [{}] }, { timeoutMs: 1_000, ...options }),
     operationStatus: (operationId) => sandbox.operationSnapshot(sandbox.getOperation(operationId), true),
@@ -1534,4 +1546,104 @@ test("workflow references ship together, resolve their headings and contain pars
     }
   }
   for (const file of pages.keys()) if (!file.endsWith("/SKILL.md")) assert.ok(linked.has(file), file);
+});
+
+function vectorWire(session) {
+  const items = ["8:1", "8:2"].map((nodeId) => ({ nodeId, svg: vectors.triangle, bounds: "match", outlineStroke: false }));
+  return { contextId: session.batchContextId, pageId: session.info.pageId, items };
+}
+
+test("vector owner independently screens forwarded markup, capability, page, session and strict wire fields", async () => {
+  const h = await commandHarness({ vector: true });
+  const name = "replaceVectorShapes";
+  const request = (input, tracked = false) => h.request("POST", "/v1/mcp-command", { name, input, tracked });
+  const input = vectorWire(h.session);
+  const items = input.items;
+  for (const bad of [
+    { path: "/absolute.svg" }, { bounds: "fit" }, { nodeId: items[0].nodeId }, { script: "never" },
+    { svg: '<svg><image href="https://example.org/logo"/></svg>' }, { svg: "<svg><script/></svg>" },
+    { svg: "<svg>" + "é".repeat(1024 * 1024) + "</svg>" },
+  ]) assert.equal((await request({ ...input, items: [items[0], { ...items[1], ...bad }] })).status, 400);
+  assert.equal((await request(input, true)).status, 400);
+  assert.equal((await request({ ...input, contextId: randomUUID() })).status, 400);
+  assert.equal((await request({ ...input, pageId: "0:2" })).status, 400);
+  h.session.info.fileKey = "another-file";
+  assert.match((await request(input)).body.error, /connection or page changed/);
+  h.session.info.fileKey = h.session.initialFileKey;
+  h.session.info.pluginVersion = "older";
+  assert.match((await request(input)).body.error, /matching/);
+  h.session.info.pluginVersion = "current";
+  h.session.info.capabilities.pop();
+  assert.match((await request(input)).body.error, /lacks vector-replacement-v1/);
+  assert.equal(h.session.queue.length, 0);
+});
+
+test("vector proxy checks the owner and plugin before forwarding and identifies all uncertain IDs on lost replies", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const bridge = { version: "current", capabilities: [] };
+  const plugin = { pluginVersion: "current", capabilities: [] };
+  let forwarded = 0;
+  const proxy = vm.createContext({
+    ...proxyProcess, async ownerRequest(path) {
+      if (path === "/v1/status") return { bridge, connected: true, plugin };
+      forwarded++;
+      throw new Error("Lost owner response");
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("function needsDesignSystemTools("), source.indexOf("function sendLocalCommand(")) +
+    source.slice(source.indexOf("async function sendCommand("), source.indexOf("function output(")), proxy);
+  const send = () => proxy.sendCommand("replaceVectorShapes", vectorWire({ info: { pageId: "0:1" } }));
+  await assert.rejects(send(), /Owner lacks vector-replacement-v1/);
+  bridge.capabilities.push("vector-replacement-v1");
+  await assert.rejects(send(), /plugin.*lacks vector-replacement-v1/);
+  plugin.capabilities.push("vector-replacement-v1");
+  bridge.version = "old";
+  await assert.rejects(send(), /matching owner/);
+  assert.equal(forwarded, 0);
+  bridge.version = "current";
+  await assert.rejects(send(), /unknown.*0:1.*8:1.*8:2/);
+  assert.equal(forwarded, 1);
+});
+
+test("vector owner preserves uncertain IDs for dispatched timeouts, session loss and plugin errors", async () => {
+  for (const loss of ["queued", "timeout", "disconnect", "error"]) {
+    const h = await commandHarness({ vector: true });
+    const input = vectorWire(h.session);
+    const pending = h.send("replaceVectorShapes", input);
+    const check = assert.rejects(pending, loss === "queued" ? /not dispatched/ : /unknown.*0:1.*8:1.*8:2/);
+    if (loss === "queued") h.expire();
+    else {
+      const { body: { command } } = await h.request("GET", "/v1/poll?sessionId=test");
+      assert.equal(command.input.fileKey, "test-file");
+      assert.equal(command.input.contextId, undefined);
+      const checkActive = () => h.request("POST", "/v1/heartbeat", { sessionId: "test", vectorCommandId: command.id });
+      assert.equal((await checkActive()).status, 204);
+      if (loss === "timeout") h.expire();
+      if (loss === "disconnect") h.replaceSession();
+      if (loss === "error") await h.request("POST", "/v1/result", { sessionId: "test", id: command.id, ok: false, error: "failed" });
+      if (loss !== "disconnect") assert.equal((await checkActive()).status, 409);
+    }
+    await check;
+  }
+});
+
+test("vector reply validation rejects false success, missing evidence and inconsistent recovery partitions", async () => {
+  const h = await commandHarness({ vector: true });
+  const input = vectorWire(h.session);
+  const box = { x: 10, y: 10, width: 40, height: 40 };
+  const completed = input.items.map(({ nodeId }) => ({ nodeId, name: "Mark", outlined: false, method: "vectorPaths", before: box, after: box }));
+  const result = { pageId: "0:1", ok: true, completed, uncertainNodeIds: [], uncertainTemporaryNodeIds: [], unattemptedNodeIds: [] };
+  const failure = { ...result, ok: false, completed: completed.slice(0, 1), failed: { nodeId: "8:2", phase: "write", error: "setter" },
+    uncertainNodeIds: ["8:2"], undoWarning: "Check undo" };
+  assert.equal(h.readVectorResult(input, result).ok, true);
+  assert.equal(h.readVectorResult(input, failure).undoWarning, "Check undo");
+  for (const bad of [
+    { ...result, completed: completed.toReversed() }, { ...result, pageId: "0:2" }, { ...result, completed: [] },
+    { ...result, uncertainTemporaryNodeIds: ["tmp"] }, { ...result, error: "conflict" },
+    ...[{ x: 12 }, { width: 50 }, { width: 0 }].map((delta) => ({
+      ...result, completed: [{ ...completed[0], after: { ...box, ...delta } }, completed[1]],
+    })),
+    { ...failure, uncertainNodeIds: ["8:1"] }, { ...failure, unattemptedNodeIds: ["8:2"] },
+    { ...failure, failed: { ...failure.failed, phase: "import" } }, { ...failure, ok: true },
+  ]) assert.throws(() => h.readVectorResult(input, bad), /unknown.*8:1.*8:2/);
 });

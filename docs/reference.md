@@ -205,6 +205,7 @@ The following tools expose specific Figma operations.
 - `figma_get_component_keys` — keys for component and component set IDs, or for a name prefix such as `flags/`, with variant IDs and ready-made `preferredValue` entries for instance-swap properties.
 - `figma_duplicate_node` — optional `parentId`, `x` and `y` place the copy in the right parent. `figma_create_rectangle`, `figma_create_ellipse` and `figma_create_frame` accept `noFill`, and `fillOpacity: 0` without a colour also removes the fill; `fillOpacity`/`strokeOpacity` now apply to bound token paints.
 - `figma_query_page_nodes` — `selector` now works: TYPE, `*`, `[name=..]`, `[name*=..]`, `[name^=..]`, `[name$=..]`, `[type=..]`, `[visible=..]`, with space (descendant) and `>` (child). Figma's plugin API has no built-in selector engine, so anything else is rejected with an error.
+- `figma_replace_vector_shapes` — [replace existing vector geometry from local SVGs](#replace-vector-shapes-in-place) on a confirmed page.
 - `figma_import_svg_files` — import up to 100 SVG files from absolute paths, read and screened by the server, returning node IDs per file. `figma_import_svg` also accepts `path` instead of inline `svg`.
 
 - `figma_create_frame` — exact dimensions, solid fill/stroke, clipping, auto-layout, and optional parent.
@@ -364,26 +365,45 @@ With `compact-nodes-v1` on both sides, use `figma_query_page_nodes` with `detail
 - With `read-properties-v1` use `figma_component_properties` with `nodeId` and `readOnly:true` alone. It reports the owner ID and actual definitions, including a variant's set, without selection, edits or undo.
 - With `compact-writes-v1` pass `detail:"summary"` to standalone `figma_set_instance_properties` or `figma_create_components`. Successful calls retain every updated or created ID in input order. Omit detail for per-item results. After failure, inspect requested IDs, any replacement IDs and uncertain targets before retrying.
 
-## Vector replacement feasibility check
+## Replace vector shapes in place
 
-**Held.** There is no replacement tool. Only run this experiment with separate permission in a disposable local Design file and an isolated development-plugin test harness. Never use an open production file, the bridge command channel or an installed plugin for the experiment. [VectorNode](https://developers.figma.com/docs/plugins/api/VectorNode/) documents automatic geometry changes. [InstanceNode](https://developers.figma.com/docs/plugins/api/InstanceNode/) exposes overrides. Neither proves that a colour override survives editing the main vector.
+Use `figma_replace_vector_shapes` for approved edits to existing local artwork. This standalone tool writes geometry on the original VECTOR. It never replaces the layer, detaches an instance or reapplies an override. Editing a main can affect placements throughout the file. Record the affected instance and child IDs, main links, bounds, constraints, fill aliases and overrides before changing it.
 
-1. Make a local main with one 16×16 square VECTOR at (4,4) in a 24×24 frame. Name it Mark, set both constraints to CENTER and bind its solid fill to a local blue colour variable. Place three linked instances. Leave one inherited, override the second child fill to red and bind the third to a different green variable. Change the blue variable once to prove inheritance and both overrides. Record each main, instance and child ID, name, constraints, x/y, width/height, transforms, fill arrays, alias IDs, `instance.overrides` and a screenshot.
-2. Start with this fixed, trusted fixture in the scratch harness, with `original` referring to the verified main's existing vector. No file reads, transforms, flattening or paint assignment.
+Confirm one Design plugin, the intended file and current page with `figma_bridge_status`. Check the tool schema, matching client, owner and plugin versions and `vector-replacement-v1` in **both** capability lists. Copy `plugin.batchContextId` and `plugin.pageId` from that status. Refresh both after a reconnect. Substitute verified IDs and absolute paths in this example.
 
-```js
-const tmp = figma.createNodeFromSvg('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M0 0H16L8 16Z"/></svg>')
-try {
-  const [v] = tmp.children
-  if (tmp.children.length !== 1 || v.type !== "VECTOR" || !v.vectorPaths.length) throw Error("Stop")
-  original.vectorPaths = v.vectorPaths
-} finally {
-  tmp.remove()
+```json
+{
+  "contextId": "efe3ff54-eb40-406d-aeee-de719010c181",
+  "pageId": "0:1",
+  "items": [
+    {"nodeId": "4:2", "expectedName": "Mark", "path": "/assets/triangle.svg"},
+    {"nodeId": "5:2", "path": "/assets/wide.svg", "bounds": "intrinsic"},
+    {"nodeId": "6:2", "path": "/assets/stroke.svg", "outlineStroke": true, "bounds": "intrinsic"}
+  ]
 }
 ```
 
-3. Reacquire all nodes by ID after propagation and after reopening the scratch file. Compare all recorded values and the visible triangle on each instance. Change blue again and confirm only the inherited child follows. Record automatic bounds drift separately. Undo and check restoration. If any override, alias or identity changes, stop and report the before/after evidence. Do not reconstruct overrides or swap nodes.
-4. On fresh copies repeat using `await original.setVectorNetworkAsync(v.vectorNetwork)`, then a stroked open path with no fill and `v.outlineStroke()` on the temporary vector only. Require one non-null outlined VECTOR, remove any separately returned temporary output in cleanup and check for leftovers. Try different bounds and two independently coloured mains. A future operation must preflight every input, reuse the existing trusted SVG path and markup checks and reject multi-vector, mixed, empty or ambiguous reductions before editing originals. No implementation decision until the native comparison passes.
+### Supported vectors and sizes
+
+- Supply 1–12 distinct vector IDs on this page. Use the optional exact `expectedName` guard. Choose visible, unlocked, free-positioned vectors with one closed contour, one solid fill (including a colour variable), no stroke, no mask, no corner treatment and no width or height binding. Local main and variant children are eligible. Ancestors must be local frames, components, component sets or sections. In auto layout the target must already be absolute. Instance descendants, library mains, groups, Boolean operations and slots are excluded.
+- Use trusted local UTF-8 `.svg` files only. Both the supplied and resolved paths must end in `.svg`. The existing screening and limits apply (2 MiB each, 24 MiB total). Only screened markup reaches Figma. Screening is best effort. Supply a plain `<svg>` with one direct `<path>`, a single contour and no transforms, CSS, references, masks or other elements. Use dimensions in px or a `viewBox` with matching dimensions if both are present. Keep each dimension at most 10,000 px, absolute coordinate values at most 100,000 and paths within 10,000 points.
+- Use one closed fill with no stroke, or explicitly set `outlineStroke:true` for one solid stroke with `fill="none"`. Use three- or six-digit hex colours, black, white or currentColor. Figma outlines only the temporary input. A compound outline, multiple paths or a mixed fill and stroke fails preflight. The original layer supplies all paint.
+- Only translations are supported. The tool discards SVG canvas padding and the temporary vector's offset. It anchors the tight geometry at the target's existing parent-relative x/y. It never scales, stretches or centres it. Default `bounds:"match"` requires both dimensions to agree within 0.001 px. Explicit `bounds:"intrinsic"` allows the tight artwork size to change, including after outlining. Check clearance and clipping. Equal-size fills and outlines use `vectorPaths`. Different-size fills use `setVectorNetworkAsync` with geometry alone. Exact matches skip the original write.
+
+[Figma can adjust vector bounds as vertices change](https://developers.figma.com/docs/plugins/api/VectorNode/). The plugin preflights every target, imports and rehearses each change on temporary artwork, and verifies removal by ID before the first original write. It rechecks the session, page and snapshots, then writes in order and reads back geometry, bounds, ID, parent, name, constraints, paints, styles and bindings. Each `completed` entry includes the ID, method, outline flag and before/after bounds. These checks cover the targets. Verify propagation and placed colours separately.
+
+**Recovery.** A preflight or import failure leaves the original setters uncalled for the affected and remaining items. Inspect `failed.nodeId`, `phase` and `error`, including `uncertainTemporaryNodeIds` for unconfirmed removal or unexplained creations. A setter can throw after changing a vector. Earlier verified entries remain in `completed`, the attempted ID goes in `uncertainNodeIds`, and `unattemptedNodeIds` lists targets still awaiting a write or no-op check. There is no rollback. Keep any `undoWarning`. On a lost or inconsistent response inspect every requested ID and check the page for leftover artwork before retrying only confirmed missing changes.
+
+### Desktop evidence and remaining acceptance
+
+A separate native experiment in a disposable private draft passed three cases on three mains. A same-size triangle used `vectorPaths`, a 55×30 triangle used `setVectorNetworkAsync`, and a temporary outlined stroke used `vectorPaths`. Each original and both placed children retained IDs, names, constraints and fills as geometry changed. The inherited variable colour and explicit red override survived closing and reopening the entire draft in all three cases. The independent smoke test of `f7caf53` covered earlier tools. **The new MCP tool still needs Desktop acceptance.** Other shapes, override combinations and undo behaviour remain unproven.
+
+### Manual vector test
+
+1. Run `node test/support/vector-fixtures.mjs --scratch` in this checkout. It writes five small SVGs to a fresh temporary directory and prints an MCP template. Use a **new disposable private Design draft** with an authorised development build. Check status as above.
+2. Make three separate 80×80 local mains. In each, use the VECTOR from `square.svg` as a direct child named Mark at (10,10), 40×40, MIN/MIN. Bind its solid fill to a local blue variable. Place two instances per main. Keep one inherited and override the other child's fill to red. Record all nine vector IDs, the six main links, names, constraints, aliases, positions, bounds, appearance and page contents.
+3. Substitute the main **child** IDs in the template. Try the second item without `bounds` and expect a size rejection. With the original template, substitute `multiple.svg` for the last file and expect rejection. Confirm no original changes or leftover imports. Also try targeting an instance child and expect refusal.
+4. Call the printed three-item request with fresh context. Expect three verified results in order, two triangles and a filled outline. Check exact x/y, sizes, all nine appearances and IDs, aliases, constraints, main links and overrides. Check for stray frames, vectors or outlines. Close and reopen the draft and compare again. Change the blue variable and confirm only inherited colours follow. On a fresh scratch copy check one undo restores the original geometry without debris. Record any discrepancy and stop before wider use.
 
 ## Extended ordered actions
 
