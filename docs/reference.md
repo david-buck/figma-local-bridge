@@ -6,7 +6,7 @@ The [README](../README.md) has setup and the quickest review path. The bundled [
 
 ### Identify the bridge owner on macOS
 
-In `figma_bridge_status`, `bridge` describes the listener and `mcpProcess` describes this client's server. When `mcpProcess.role` is `proxy`, restarting that client alone can leave an older owner running in another client, such as Codex. Compare both versions, `plugin.pluginVersion` and the required capabilities. Builds with the same version can have different capabilities. A connected plugin can still lack a tool.
+In `figma_bridge_status`, `bridge` describes the listener and `mcpProcess` describes this client's server. When `mcpProcess.role` is `proxy`, restarting that client alone can leave an older owner running in another client. Compare both versions, `plugin.pluginVersion` and the required capabilities. Builds with the same version can have different capabilities. A connected plugin can still lack a tool.
 
 For the default port, run these read-only checks. Replace `PID,PPID` with the listener and parent numbers from the first command.
 
@@ -182,7 +182,7 @@ An in-place conversion or newly combined set may remain after a later failure. C
 
 The following tools expose specific Figma operations.
 
-- `figma_run_batch` — make one round trip on a verified page and connection. When both the bridge owner and plugin advertise `ordered-batch-v3`, a batch can contain up to 24 ordered steps and 48 direct node writes. Otherwise, the limits are 12 steps and 32 direct node writes. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. With `constraints-v1` on both sides, add [`setConstraints`](#constrain-an-overlay-in-a-batch). Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See the example below.
+- `figma_run_batch` — make one round trip on a verified page and connection. When both the bridge owner and plugin advertise `ordered-batch-v3`, a batch can contain up to 24 ordered steps and 48 direct node writes. Otherwise, the limits are 12 steps and 32 direct node writes. Choose from `createFrame`, `setLayout`, `renameNodes`, `createComponents`, `combineAsVariants`, and `createComponentInstance`. With `ordered-batch-v2` you can also use `importSvgFiles`, `setInstanceProperties` and compact results. With `constraints-v1` on both sides, add [`setConstraints`](#constrain-an-overlay-in-a-batch). Copy `plugin.batchContextId` as `contextId` and `plugin.pageId` as `pageId` from `figma_bridge_status`. See [extended actions](#extended-ordered-actions) for moves, duplication, binding and verified component sources.
 
 - `figma_create_variables` — create or update up to 200 local COLOR, FLOAT, STRING or BOOLEAN variables in one collection per call. Get exact collection and mode names from `figma_list_design_system_assets` → `variables.localCollections`. Match `variables.local[].collectionId` and check values by mode ID with `figma_list_page_tokens`. Matching the collection name, variable name and type keeps the ID. Supply just the mode values or same-type aliases you intend to change. Other modes retain their values. Aliases accept local IDs or names, including forward references within this variable list. A typo in a collection, variable or declared mode name can create a new entry.
 - `figma_bind_variables` — bind variables to numeric, boolean, text and paint properties (`fills`/`strokes` take COLOR variables). Validate first; inspect affected fields after a write failure.
@@ -190,9 +190,10 @@ The following tools expose specific Figma operations.
 - `figma_create_text_styles` / `figma_create_effect_styles` / `figma_create_paint_styles` — create or update named local styles in batches, matched by name. Text styles load their fonts first; paint styles can bind a colour variable.
 - `figma_apply_styles` — apply local text, effect, fill and stroke styles to one node by ID. Mixed style IDs require range-aware editing. Restoring an ID alone may leave changes to local formatting after a failure.
 - `figma_create_components` — convert frames or groups (including imported SVG frames) in place, with optional `names`, `descriptions` and `descriptionMarkdowns`. Targets must be outside instances, components and sets. Avoid including both a container and its descendant.
-- `figma_set_description` — set the searchable description on components, component sets, styles or variables by ID, up to 100.
+- `figma_set_description` — replace the entire searchable description on up to 100 components, component sets, styles or variables by ID. Preserve any unrelated wording.
 - `figma_combine_as_variants` — combine sibling components named `Property=Value, ...` into a component set, validating the properties and optionally laying the variants out in a padded white grid.
-- `figma_component_properties` — add or edit TEXT, BOOLEAN and INSTANCE_SWAP properties and link them to layers using the keys Figma returns. Existing VARIANT definitions support renaming only.
+- `figma_preview_structure` — [inspect possible override and property-link loss](#structural-previews-and-warnings) without editing.
+- `figma_component_properties` — read definitions with `readOnly:true` or add or edit TEXT, BOOLEAN and INSTANCE_SWAP properties and link them to layers using the keys Figma returns. Existing VARIANT definitions support renaming only.
 - `figma_set_instance_exposure` — [expose or unexpose a nested instance](#expose-a-nested-instance) on its containing main or variant.
 - `figma_add_variant_interactions` — [add hover or press connections](#connect-variants) between siblings in one component set.
 - `figma_create_page` — create a page, optionally switching to it.
@@ -214,10 +215,10 @@ The following tools expose specific Figma operations.
 - `figma_import_svg` — place a validated SVG string as editable vectors.
 - `figma_list_fonts` — discover installed typefaces and style names.
 - `figma_list_pages` / `figma_navigate_to_page` — inspect and switch the active page.
-- `figma_query_page_nodes` — inspect node IDs, bounds, ancestry, child counts and visual metadata. Pass exact `nodeIds` for [compact design-system readback](#readback-and-recovery).
+- `figma_query_page_nodes` — inspect node IDs, bounds, ancestry, child counts and visual metadata. Pass exact `nodeIds` for [compact design-system readback](#readback-and-recovery) or [select fields and count matches](#smaller-reads-and-results).
 - `figma_inspect_canvas_layout` — list native sections and the occupied canvas envelope, or collision-check an existing/proposed placement against visible siblings.
 - `figma_screenshot` — return a PNG for a selected node or the visible page.
-- `figma_move_resize_reparent`, `figma_set_selection`, `figma_duplicate_node` — controlled structural editing.
+- `figma_move_resize_reparent`, `figma_set_selection`, `figma_duplicate_node` — controlled structural editing. Check [layer order](#layer-order) and [loss warnings](#structural-previews-and-warnings) first.
 - `figma_rename_nodes` — rename up to 100 frames or layers after preflight. Supply each current `expectedName` to guard against stale names. This guard is required in `figma_run_batch` and optional in a standalone call.
 - `figma_read_text` / `figma_update_text` — inspect and replace existing editable text with its current fonts loaded first.
 - `figma_set_text_case` — display existing natural-case copy as uppercase, lowercase, title case, small caps, or original without rewriting its characters.

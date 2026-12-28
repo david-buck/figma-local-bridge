@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -258,6 +258,11 @@ test("bridge advertises and orchestrates review and copy-sync workflows", async 
 
   const listed = await rpc.request("tools/list");
   const toolNames = new Set(listed.tools.map((tool) => tool.name));
+  for (const [, body] of await workflowFiles()) {
+    for (const [, name] of body.matchAll(/`(figma_[a-z_]+)`/g)) {
+      if (name !== "figma_local") assert.ok(toolNames.has(name), "Workflow refers to missing tool " + name);
+    }
+  }
   for (const name of [
     "figma_prepare_review", "figma_read_copy", "figma_apply_copy_updates", "figma_set_text_frame", "figma_split_text_block",
     "figma_archive_nodes", "figma_supersede_layout", "figma_compose_frame", "figma_start_composition", "figma_operation_status", "figma_copy_style_from_node", "figma_list_page_tokens", "figma_copy_image_fill", "figma_place_local_image",
@@ -1496,4 +1501,37 @@ test("an older connected plugin cannot silently ignore new property or placement
   }
   assert.equal(h.session.queue.length, 0);
   assert.equal(h.session.pending.size, 0);
+});
+
+async function workflowFiles() {
+  const root = new URL("../skills/figma-local-workflow/", import.meta.url);
+  const refs = await readdir(new URL("references/", root));
+  const files = ["SKILL.md", ...refs.filter((f) => f.endsWith(".md")).map((f) => "references/" + f)];
+  return Promise.all(files.map(async (file) => {
+    const url = new URL(file, root);
+    return [url.href, await readFile(url, "utf8")];
+  }));
+}
+
+test("workflow references ship together, resolve their headings and contain parseable JSON examples", async () => {
+  const pages = new Map(await workflowFiles());
+  const linked = new Set();
+  for (const [file, body] of pages) {
+    for (const [, text] of body.matchAll(/```json\n([\s\S]+?)\n```/g)) JSON.parse(text);
+    for (const [, link] of body.matchAll(/\]\(([^)]+)\)/g)) {
+      const url = new URL(link, file);
+      if (url.protocol === "https:") continue;
+      const hash = url.hash;
+      url.hash = "";
+      const target = pages.get(url.href);
+      assert.ok(target, "Missing bundled reference " + link);
+      linked.add(url.href);
+      if (hash) {
+        const headings = [...target.matchAll(/^#+ (.+)$/gm)].map(([, title]) =>
+          "#" + title.toLowerCase().replace(/[^a-z0-9 -]/g, "").replaceAll(" ", "-"));
+        assert.ok(headings.includes(hash), "Missing heading " + link);
+      }
+    }
+  }
+  for (const file of pages.keys()) if (!file.endsWith("/SKILL.md")) assert.ok(linked.has(file), file);
 });
