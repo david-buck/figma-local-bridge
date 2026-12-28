@@ -1,14 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-29
 
 - Place, duplicate or reorder individual layers by final child index with `layer-index-v1`. See [supported tools and the Desktop check](docs/reference.md#layer-order).
 - Added bounded field projections, count-only queries, read-only component definitions and optional standalone write summaries. See [smaller reads and results](docs/reference.md#smaller-reads-and-results).
-- Documented the [scratch-only vector feasibility check](docs/reference.md#vector-replacement-feasibility-check). Replacement remains on hold pending native override evidence.
+- Documented the [scratch-only vector feasibility check](docs/reference.md#vector-replacement-feasibility-check). Separate scratch experiments preserved vector identity, inherited and overridden fills, variables and constraints across a complete Desktop close/reopen. The new replacement command itself is not included in this release.
 - Extended ordered batches with movement, duplication and variable binding. Fixed placed library overrides and allowed verified same-file component sources. See the [batch scratch check](docs/reference.md#scratch-check-for-batch-moves).
 - Added [read-only structural previews](docs/reference.md#structural-previews-and-warnings), guards for possible text or override loss and verified variant property links on duplication.
 - Distinguished same-client reconnects from takeovers. Preserved pending command errors, guarded stale sessions and added [bounded reconnect history and recovery guidance](docs/reference.md#connection-recovery).
 - Shortened the [local workflow](skills/figma-local-workflow/SKILL.md) and moved specialist guidance into portable references.
+
+Desktop smoke checks passed final-index movement, duplication and reparenting, ordered batch moves and variable binding, compact reads, component conversion, properties and instance creation. Other new paths have automated regression coverage. Restart both the bridge owner and Figma development plugin after updating.
 
 ## 1.1.0 — 2026-12-19
 
