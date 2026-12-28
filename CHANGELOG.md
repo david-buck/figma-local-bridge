@@ -5,6 +5,7 @@
 - Place, duplicate or reorder individual layers by final child index with `layer-index-v1`. See [supported tools and the Desktop check](docs/reference.md#layer-order).
 - Added bounded field projections, count-only queries, read-only component definitions and optional standalone write summaries. See [smaller reads and results](docs/reference.md#smaller-reads-and-results).
 - Documented the [scratch-only vector feasibility check](docs/reference.md#vector-replacement-feasibility-check). Replacement remains on hold pending native override evidence.
+- Extended ordered batches with movement, duplication and variable binding. Fixed placed library overrides and allowed verified same-file component sources. See the [batch scratch check](docs/reference.md#scratch-check-for-batch-moves).
 
 ## 1.1.0 — 2026-12-19
 

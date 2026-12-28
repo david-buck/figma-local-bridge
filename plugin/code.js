@@ -168,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -1764,11 +1764,24 @@ function resolveVariant(set, requested, base) {
   return matches[0];
 }
 
-function validateBatchInstance(component, properties, loaded = false) {
+function batchMainAllowed(component, extended, placed) {
+  if (!component || component.removed || component.type !== "COMPONENT") return false;
   const owner = propertyOwner(component);
-  if (component.remote || owner.remote || component.type !== "COMPONENT" || (loaded ? !belongsToCurrentPage(component) : sceneNode(component.id).type !== "COMPONENT")) {
-    throw new Error("A batch instance requires a local component on the confirmed page.");
+  if (owner.removed) return false;
+  if (component.remote || owner.remote) return extended && placed;
+  if (belongsToCurrentPage(component)) return true;
+  if (!extended || component.remote !== false || owner.remote !== false) return false;
+  for (let parent = owner.parent; parent; parent = parent.parent) {
+    if (parent.type === "PAGE") return !parent.removed && parent.parent?.type === "DOCUMENT" && parent.parent === figma.root;
   }
+  return false;
+}
+
+function validateBatchInstance(component, properties, extended, placed = false) {
+  if (!batchMainAllowed(component, extended, placed)) {
+    throw new Error("A batch instance requires a verified local component in this file. Cross-page sources and placed library overrides need ordered-batch-edits-v1.");
+  }
+  const owner = propertyOwner(component);
   const definitions = owner.componentPropertyDefinitions ?? {};
   for (const [key, value] of Object.entries(properties ?? {})) {
     const type = Object.prototype.hasOwnProperty.call(definitions, key) ? definitions[key]?.type : undefined;
@@ -1781,13 +1794,16 @@ function validateBatchInstance(component, properties, loaded = false) {
   }
 }
 
-async function createComponentInstance(input, checkContext) {
+async function createComponentInstance(input, checkContext, extended) {
   const pageId = figma.currentPage.id;
   if (input.index !== undefined || input.parentId) planPlacement(input);
   let component;
   const hasVariantProperties = input.variantProperties && Object.keys(input.variantProperties).length > 0;
   if (input.componentId) {
     const source = await figma.getNodeByIdAsync(input.componentId);
+    if (checkContext && (source?.id !== input.componentId || source.removed || source.remote)) {
+      throw new Error("Batch creation requires the exact local component or set ID.");
+    }
     if (source?.type === "COMPONENT_SET") {
       component = resolveVariant(source, input.variantProperties);
     } else if (source?.type === "COMPONENT") {
@@ -1809,7 +1825,7 @@ async function createComponentInstance(input, checkContext) {
   }
   if (checkContext) {
     await checkContext();
-    validateBatchInstance(component, input.componentProperties);
+    validateBatchInstance(component, input.componentProperties, extended);
   }
   if (figma.currentPage.id !== pageId) throw new Error("The page changed during component lookup.");
   const place = planPlacement(input, { component });
@@ -2284,7 +2300,7 @@ function boundVariableId(node, field) {
   return Array.isArray(binding) ? binding[0]?.id : binding?.id;
 }
 
-async function bindVariables(input) {
+async function bindVariables(input, checkContext) {
   const fail = (message) => { throw new Error(`No variables were bound: ${message}`); };
   if (input.bindings.length === 0) fail("supply at least one binding.");
   if (input.bindings.length > 200) fail("at most 200 bindings can be applied per call.");
@@ -2306,6 +2322,7 @@ async function bindVariables(input) {
     if (!variableCache.has(binding.variableId)) variableCache.set(binding.variableId, await figma.variables.getVariableByIdAsync(binding.variableId));
     const variable = variableCache.get(binding.variableId);
     if (!variable) fail(`${where}: variable ${binding.variableId} was not found.`);
+    if (checkContext && (variable.id !== binding.variableId || variable.remote)) fail("A batch needs an exact local variable ID.");
     if (variable.resolvedType !== boundVariableTypes[field]) fail(`${where}: ${field} needs a ${boundVariableTypes[field]} variable but "${variable.name}" is ${variable.resolvedType}.`);
     if (boundTextFields.has(field) && node.type !== "TEXT") fail(`${where}: ${field} applies to text nodes only (${node.name} is ${node.type}).`);
     if (boundAutoLayoutFields.has(field) && (!("layoutMode" in node) || node.layoutMode === "NONE")) fail(`${where}: ${field} needs an auto-layout frame, component or instance.`);
@@ -2324,7 +2341,15 @@ async function bindVariables(input) {
       loadedText.add(node.id);
       await loadCurrentTextFonts(node);
     }
-    plan.push({ node, field, paintIndex, variable });
+    const snapshot = () => [mixedValue(node[field]), node.boundVariables?.[field] ?? null];
+    plan.push({ node, field, paintIndex, variable, ...(checkContext ? { snapshot, before: cloneValue(snapshot()) } : {}) });
+  }
+  if (checkContext) {
+    await checkContext();
+    for (const { node, snapshot, before, variable } of plan) {
+      if (node.removed || !belongsToCurrentPage(node) || variable.removed || variable.remote ||
+          !sameDesignValue(snapshot(), before)) fail("Binding target changed before writing. Inspect " + node.id + ".");
+    }
   }
 
   const undo = [];
@@ -2333,6 +2358,10 @@ async function bindVariables(input) {
     for (const target of step.targets) {
       if (target.previousId) {
         const previous = await figma.variables.getVariableByIdAsync(target.previousId);
+        if (checkContext) {
+          await checkContext();
+          if (!belongsToCurrentPage(step.node) || !previous) throw new Error("Cannot restore original binding.");
+        }
         if (previous) { step.node.setBoundVariable(target.field, previous); continue; }
       }
       step.node.setBoundVariable(target.field, null);
@@ -2361,10 +2390,38 @@ async function bindVariables(input) {
       }
     }
   } catch (error) {
-    for (const step of undo.reverse()) { try { await restoreBinding(step); } catch (_) {} }
+    for (const step of undo.reverse()) {
+      try {
+        if (checkContext) {
+          await checkContext();
+          if (!belongsToCurrentPage(step.node)) continue;
+        }
+        await restoreBinding(step);
+      } catch (_) { /* The batch reports all attempted targets as uncertain. */ }
+    }
+    if (checkContext) {
+      const failure = new Error(errorMessage(error));
+      failure.uncertainNodeIds = [...new Set(undo.map(({node}) => node.id))];
+      throw failure;
+    }
     throw error;
   }
   const nodeIds = [...new Set(plan.map((item) => item.node.id))];
+  if (checkContext) {
+    try {
+      for (const { node, field, paintIndex, variable } of plan) {
+        const matches = ["fills", "strokes"].includes(field)
+          ? node[field]?.[paintIndex]?.boundVariables?.color?.id === variable.id
+          : (field === "cornerRadius" ? boundCornerFields : [field]).every((key) => boundVariableId(node, key) === variable.id);
+        if (!matches) throw new Error("Binding readback failed for " + node.id + ".");
+      }
+      return { mutatedNodeIds: nodeIds, verifiedCount: plan.length };
+    } catch (error) {
+      const failure = new Error(errorMessage(error));
+      failure.mutatedNodeIds = failure.uncertainNodeIds = nodeIds;
+      throw failure;
+    }
+  }
   return {
     mutatedNodeIds: nodeIds,
     boundCount: plan.length,
@@ -3320,7 +3377,7 @@ async function componentProperties(input) {
 
 // ---- Instance properties, unbinding and component keys ---------------------
 
-async function setInstanceProperties(input, checkContext, checkPage) {
+async function setInstanceProperties(input, checkContext, checkPage, extended) {
   const fail = (message) => { throw new Error(`No instance properties were changed: ${message}`); };
   if (input.items.length === 0) fail("supply at least one item.");
   if (input.items.length > 100) fail("at most 100 instances can be changed per call.");
@@ -3338,7 +3395,7 @@ async function setInstanceProperties(input, checkContext, checkPage) {
     const main = typeof instance.getMainComponentAsync === "function" ? await instance.getMainComponentAsync() : null;
     if (checkContext) {
       if (!main || (item.expectedComponentId !== undefined && item.expectedComponentId !== main.id)) fail("Unexpected main component for " + item.nodeId + ".");
-      validateBatchInstance(main, item.properties, true);
+      validateBatchInstance(main, item.properties, extended, true);
     }
     const definitions = main ? propertyOwner(main).componentPropertyDefinitions ?? {} : {};
     const requested = Object.entries(item.properties ?? {});
@@ -3381,7 +3438,7 @@ async function setInstanceProperties(input, checkContext, checkPage) {
     for (const [index, { instance, main, resolved, previous }] of plan.entries()) {
       if (current[index]?.id !== main.id) fail("The main component changed during preflight. Inspect " + instance.id + ".");
       if (instance.removed || !belongsToCurrentPage(instance)) fail("Instance left the confirmed page.");
-      validateBatchInstance(main, resolved, true);
+      validateBatchInstance(current[index], resolved, extended, true);
       const actual = instance.componentProperties;
       for (const [key, value] of Object.entries(previous)) {
         if (!actual[key] || actual[key].type !== propertyOwner(main).componentPropertyDefinitions[key]?.type ||
@@ -3423,7 +3480,7 @@ async function setInstanceProperties(input, checkContext, checkPage) {
       checkPage();
       for (const [i, { instance, main, resolved }] of plan.entries()) {
         const actual = instance.componentProperties;
-        if (mains[i]?.id !== main.id || !belongsToCurrentPage(instance) || !belongsToCurrentPage(main) ||
+        if (mains[i]?.id !== main.id || !belongsToCurrentPage(instance) || !batchMainAllowed(mains[i], extended, true) ||
             Object.entries(resolved).some(([key, value]) => actual[key]?.value !== value || actual[key]?.boundVariables?.value)) {
           throw new Error("Instance linkage or override readback failed for " + instance.id + ".");
         }
@@ -3887,6 +3944,9 @@ function extraFrameLayout(input) {
 // Fixed action surface; adding a new operation requires an explicit schema and
 // reference mapping. This dispatches native handlers, never user-supplied code.
 const orderedBatchActions = {
+  moveResizeReparent: { fields: ["nodeId", "parentId"], outputs: () => 0 },
+  duplicateNode: { fields: ["nodeId", "parentId"], outputs: () => 1 },
+  bindVariables: { items: "bindings", fields: ["nodeId"], outputs: () => 0 },
   importSvgFiles: { fields: ["parentId"], outputs: (input) => input.files.length },
   setInstanceProperties: { items: "items", fields: ["nodeId"], outputs: () => 0 },
   createFrame: { fields: ["parentId"], outputs: () => 1 },
@@ -3902,9 +3962,9 @@ function mapBatchNodeIds(spec, input, transform) {
   const next = { ...input };
   if (spec.items) {
     if (!Array.isArray(input[spec.items])) throw new Error("Batch step is missing its target list.");
-    next[spec.items] = input[spec.items].map((item) => ({ ...item, nodeId: transform(item.nodeId) }));
+    next[spec.items] = input[spec.items].map((item) => ({ ...item, nodeId: transform(item.nodeId, item) }));
   } else {
-    for (const key of spec.fields ?? []) if (key in input) next[key] = transform(input[key]);
+    for (const key of spec.fields ?? []) if (key in input) next[key] = transform(input[key], key);
     for (const key of spec.arrays ?? []) {
       if (!Array.isArray(input[key])) throw new Error("Batch step is missing its node list.");
       next[key] = input[key].map(transform);
@@ -3914,6 +3974,9 @@ function mapBatchNodeIds(spec, input, transform) {
 }
 
 function acceptsBatchSource(action, fieldIndex, source) {
+  // A duplicate keeps its source type. Its native type is checked at use.
+  if (source === "duplicateNode") return true;
+  if (["moveResizeReparent", "duplicateNode"].includes(action) && fieldIndex === 1) return ["createFrame", "createComponents"].includes(source);
   if (action === "importSvgFiles" || action === "createComponents") return source === "createFrame";
   if (action === "setInstanceProperties") return source === "createComponentInstance";
   if (action === "combineAsVariants") return source === "createComponents";
@@ -3922,7 +3985,7 @@ function acceptsBatchSource(action, fieldIndex, source) {
   return true;
 }
 
-async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
+async function runBatch({ pageId, steps, extendedSources }, verifyOwner = async () => {}) {
   const page = figma.currentPage;
   const generation = bridgeGeneration;
   const checkInitialPage = () => {
@@ -3932,6 +3995,9 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
   };
   checkInitialPage();
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > 24) throw new Error("Batches require 1 to 24 ordered steps.");
+  const metadata = steps.map((step) => step?.action === "importSvgFiles" && Array.isArray(step.input?.files)
+    ? { ...step, input: { ...step.input, files: step.input.files.map(({ svg, ...file }) => file) } } : step);
+  if (utf8Length(JSON.stringify(metadata)) > 65536) throw new Error("Step metadata exceeds 64 KiB. No steps ran.");
   const planned = new Map();
   const consumed = new Set();
   let importGroup;
@@ -3943,6 +4009,14 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
       throw new Error("Invalid batch action, arguments, or step ID; no steps ran.");
     }
     const spec = orderedBatchActions[step.action];
+    if (step.input.index !== undefined && (!["moveResizeReparent", "duplicateNode", "createFrame", "createComponentInstance"].includes(step.action) ||
+        !Number.isSafeInteger(step.input.index) || step.input.index < 0)) throw new Error("Invalid batch layer index. No steps ran.");
+    if (["moveResizeReparent", "duplicateNode"].includes(step.action) && step.input.nodeId === undefined) throw new Error("An explicit target is required.");
+    if (step.action === "bindVariables" && (!Array.isArray(step.input.bindings) || step.input.bindings.some((b) =>
+        !b || !designId(b.variableId, 300) || !Object.prototype.hasOwnProperty.call(boundVariableTypes, b.field) ||
+        (b.paintIndex !== undefined && (!Number.isInteger(b.paintIndex) || b.paintIndex < 0 || b.paintIndex > 20))))) {
+      throw new Error("Invalid batch binding. No steps ran.");
+    }
     const group = step.action === "createComponents" && step.input.nodeIds?.allFrom;
     if (step.action === "importSvgFiles") {
       const files = step.input.files;
@@ -3971,7 +4045,7 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
       throw new Error("Each batch rename requires expectedName.");
     }
     const targets = new Set();
-    if (!group) mapBatchNodeIds(spec, step.input, (reference) => {
+    if (!group) mapBatchNodeIds(spec, step.input, (reference, field) => {
       const invalid = () => { throw new Error(`Invalid reference in batch step "${step.id}"; no steps ran.`); };
       let key;
       if (typeof reference === "string") {
@@ -3987,11 +4061,17 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         if (step.action === "setConstraints" && source.topLevel) throw new Error("Top-level layers need a containing frame for constraints. No steps ran.");
         key = `step:${reference.from}:${index}`;
       }
+      if (step.action === "bindVariables") key = JSON.stringify([key, field.field, ["fills", "strokes"].includes(field.field) ? field.paintIndex ?? 0 : 0]);
       if (targets.has(key)) throw new Error("A batch action cannot repeat the same target.");
       targets.add(key);
       return reference;
     });
-    const topLevel = ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
+    if (step.action === "moveResizeReparent" && step.input.parentId && step.input.nodeId?.from) {
+      const original = planned.get(step.input.nodeId.from);
+      if (original && original.count === 1) original.topLevel = step.input.parentId === pageId;
+    }
+    const topLevel = step.input.parentId === pageId ||
+      (["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId);
     planned.set(step.id, { action: step.action, count, group, topLevel });
   }
 
@@ -4009,16 +4089,19 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
   try {
     for (const [index, step] of steps.entries()) {
       let attempted = false;
+      let input;
       try {
         await verifyOwner();
         checkContext();
         const spec = orderedBatchActions[step.action];
         const group = planned.get(step.id).group;
-        const input = group ? { ...step.input, nodeIds: resultsByStep.get(group) } : mapBatchNodeIds(spec, step.input, (value) => {
+        input = group ? { ...step.input, nodeIds: resultsByStep.get(group) } : mapBatchNodeIds(spec, step.input, (value, field) => {
           const id = value === undefined || typeof value === "string" ? value : resultsByStep.get(value.from)?.[value.index ?? 0];
           if (value !== undefined && !id) throw new Error("Previous step did not return the referenced node.");
           // These handlers do their own exact lookup and page ancestry check.
-          if (id && step.action !== "setInstanceProperties" && step.action !== "setConstraints") sceneNode(id);
+          if (id && step.action !== "setInstanceProperties" && step.action !== "setConstraints" &&
+              !(field === "componentId" && step.action === "createComponentInstance" && extendedSources) &&
+              !(field === "parentId" && id === pageId && ["moveResizeReparent", "duplicateNode", "createFrame", "createComponentInstance"].includes(step.action))) sceneNode(id);
           return id;
         });
         attempted = true;
@@ -4033,7 +4116,11 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
         } else if (group) {
           result = await createComponents(input, imported);
         } else if (step.action === "setInstanceProperties") {
-          result = await setInstanceProperties(input, recheck, checkContext);
+          result = await setInstanceProperties(input, recheck, checkContext, extendedSources);
+        } else if (step.action === "createComponentInstance") {
+          result = await createComponentInstance(input, recheck, extendedSources);
+        } else if (step.action === "bindVariables") {
+          result = await bindVariables(input, recheck);
         } else {
           result = await execute(step.action, input, undefined, recheck);
         }
@@ -4055,7 +4142,8 @@ async function runBatch({ pageId, steps }, verifyOwner = async () => {}) {
             id: step.id, action: step.action, error: errorMessage(error),
             mayHaveChangedCanvas: step.action === "setConstraints" ? Boolean(error?.uncertainNodeIds?.length) : attempted,
             createdNodeIds: nodeIds(error?.createdNodeIds), mutatedNodeIds: nodeIds(error?.mutatedNodeIds),
-            uncertainNodeIds: nodeIds(error?.uncertainNodeIds),
+            uncertainNodeIds: nodeIds(error?.uncertainNodeIds ??
+              (attempted && step.action === "moveResizeReparent" ? [input.nodeId] : [])),
           },
           unattempted: steps.slice(index + 1).map(({ id, action }) => ({ id, action })),
           recovery: "Completed edits remain. Read the target page and inspect the failed step before retrying.",
@@ -4227,6 +4315,10 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
           imageResizeAdjustments.push({ fillIndex: index, from: "CROP", to: "FILL", reason: "aspect-ratio-changed" });
         }
         await node.setFillsAsync(safeFills);
+        if (checkContext) {
+          await checkContext();
+          if (!belongsToCurrentPage(node)) throw new Error("Resize target left the confirmed page after crop adjustment.");
+        }
       }
 
       try {

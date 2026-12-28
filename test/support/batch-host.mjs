@@ -21,13 +21,26 @@ export function resetDocument(host) {
       this.children.splice(index, 0, node);
       node.parent = this;
     },
-    findOne(test) { host.scans++; return this.children.find(test) ?? null; } };
+    findOne(test) { host.scans++; return find(this.children, test); } };
+  function find(children, test) {
+    for (const node of children) {
+      if (test(node)) return node;
+      const nested = find(node.children ?? [], test);
+      if (nested) return nested;
+    }
+    return null;
+  }
   let next = 0;
   function add(type, name, fields) {
     const id = "1:" + ++next;
     const node = { type, id, name, x: 0, y: 0, width: 24, height: 24, children: [], visible: true,
       get absoluteBoundingBox() { return { x: this.x, y: this.y, width: this.width, height: this.height }; },
       remove() { if (host.keepRemoved) throw Error("Removal failed"); this.removed = true; this.parent.children.splice(this.parent.children.indexOf(this), 1); },
+      boundVariables: {},
+      setBoundVariable(field, variable) {
+        if (variable) this.boundVariables[field] = { type:"VARIABLE_ALIAS", id: variable.id };
+        else delete this.boundVariables[field];
+      },
       clone() { return add(this.type, this.name, { x: this.x, y: this.y }); },
       resize(w, h) { this.width = w; this.height = h; }, ...fields };
     page.appendChild(node);
@@ -70,7 +83,7 @@ export function resetDocument(host) {
       return { hash: "test-image" };
     },
     currentPage: page, commitUndo() { host.undo++; },
-    getNodeByIdAsync: async (id) => page.children.find((node) => node.id === id) ?? null,
+    getNodeByIdAsync: async (id) => find(page.children, (node) => node.id === id),
     createNodeFromSvg(svg) {
       if (++host.imports === host.failImport) throw Error("Native import failed");
       return add("FRAME", "SVG", { svg });

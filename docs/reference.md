@@ -265,7 +265,7 @@ The preference store is created with user-only file permissions. It contains gui
 
 ## Ordered batch example
 
-Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds` and `parentId`, supply a page-local ID or a reference to a compatible node created earlier in this call. The optional zero-based `index` defaults to zero. References cannot read other result fields, access another batch, or use a layout or rename action as a source. Forward references and repeated targets within an action fail validation.
+Give each step a unique ID. In `nodeId`, `nodeIds`, `componentId`, `componentIds` and `parentId`, supply a page-local ID or a reference to a compatible node created earlier in this call. Inside a `from` reference, the zero-based output `index` defaults to zero. A separate action-level `index` sets final sibling order. References cannot read other result fields, access another batch, or use a layout or rename action as a source. Forward references and repeated targets within an action fail validation.
 
 ```json
 {
@@ -335,7 +335,7 @@ After confirming the instance and its main, use a `setInstanceProperties` step. 
 ]}}
 ```
 
-Use up to 12 items. An instance can also come from a preceding `createComponentInstance` step. Supply `expectedComponentId` to guard the exact main component, including the specific variant when applicable. The batch requires exact exposed TEXT, BOOLEAN or INSTANCE_SWAP keys and local mains and swap targets on the confirmed page. Use the standalone instance tool for variant changes.
+Use up to 12 items. An instance can also come from a preceding `createComponentInstance` step. Supply `expectedComponentId` to guard the exact main component, including the specific variant when applicable. The batch requires exact exposed TEXT, BOOLEAN or INSTANCE_SWAP keys and local swap targets on the confirmed page. For a linked library main or one on another page, check [extended actions](#extended-ordered-actions). Use the standalone instance tool for variant changes.
 
 ### Read results and recover
 
@@ -383,3 +383,29 @@ try {
 
 3. Reacquire all nodes by ID after propagation and after reopening the scratch file. Compare all recorded values and the visible triangle on each instance. Change blue again and confirm only the inherited child follows. Record automatic bounds drift separately. Undo and check restoration. If any override, alias or identity changes, stop and report the before/after evidence. Do not reconstruct overrides or swap nodes.
 4. On fresh copies repeat using `await original.setVectorNetworkAsync(v.vectorNetwork)`, then a stroked open path with no fill and `v.outlineStroke()` on the temporary vector only. Require one non-null outlined VECTOR, remove any separately returned temporary output in cleanup and check for leftovers. Try different bounds and two independently coloured mains. A future operation must preflight every input, reuse the existing trusted SVG path and markup checks and reject multi-vector, mixed, empty or ambiguous reductions before editing originals. No implementation decision until the native comparison passes.
+
+## Extended ordered actions
+
+Check both capability lists. Use `ordered-batch-v1` for basic steps, v2 for summaries, grouped import or placed overrides, v3 for more than 12 steps or 32 writes. Maximums remain 24 steps, 48 direct writes, 12 targets per direct action and 64 KiB of step metadata. A binding consumes one direct write even when several fields target one layer.
+
+With `ordered-batch-edits-v1`, add `moveResizeReparent`, `duplicateNode` and `bindVariables`. Use their standalone fields inside `input`. An action-level `index` on moves, duplication, frame creation or instance creation also needs `layer-index-v1`. Only a creation, including a duplicate, produces a referenceable node. Use the original reference after moving it. Bind different fields or paint indices once each and check `verifiedCount`. Use literal local variable IDs.
+
+When placing from a verified local main or set on another page of this file, or editing a linked library instance, set top-level `requireExtendedActions:true`. This checks both sides before dispatch, including for steps whose IDs alone cannot distinguish those cases. Current builds negotiate this support automatically when available. Without it, older pairs retain their page-local checks and may stop at the affected step. A library main is read only through the placed instance. No key imports, changes to other pages, arbitrary scripts, page switching or deletion.
+
+### Scratch check for batch moves
+
+Use the layer-order fixture above. Confirm the current context and page, replace all placeholders with returned IDs, and use a local BOOLEAN variable set to true. Inspect A's original parent and the empty destination.
+
+```json
+{
+  "contextId": "<fresh batchContextId>",
+  "pageId": "<active page>",
+  "steps": [
+    {"id":"copy","action":"duplicateNode","input":{"nodeId":"<A>","index":0}},
+    {"id":"move","action":"moveResizeReparent","input":{"nodeId":{"from":"copy"},"parentId":"<destination>","index":0,"x":8,"y":8}},
+    {"id":"bind","action":"bindVariables","input":{"bindings":[{"nodeId":{"from":"copy"},"field":"visible","variableId":"<local boolean>"}]}}
+  ]
+}
+```
+
+Compare the copy ID with both mutated IDs, re-read its parent, geometry and bound variable, and check sibling order in Desktop. Confirm the original is unchanged. Undo on scratch, then try an out-of-range move. Expect the first copy to remain, the failed move to identify its target and the binding to be unattempted. Inspect before cleanup. Separately place from a local component on another page, then edit a pre-existing linked library instance with its exact main guard. Check linkage, overrides, untouched siblings and active page.

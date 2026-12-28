@@ -248,7 +248,7 @@ test("stale or nonlocal instance targets and mismatched overrides never report s
     assert.equal(h.instance.componentProperties["Label#1:1"].value, "Label");
   }
   h.main.remote = true;
-  assert.equal((await h.batch([overrides(h)])).isError, true);
+  assert.equal((await h.batch([{ id: "new", action: "createComponentInstance", input: {componentId:h.main.id} }])).isError, true);
   h.main.remote = false;
   h.instance.parent = { type: "PAGE", id: "3:1" };
   assert.equal((await h.batch([overrides(h)])).isError, true);
@@ -358,4 +358,124 @@ test("larger batches stop before dispatch with an older plugin; original batches
   assert.equal(h.events.length, 0);
   const r = parse(await h.batch(renamePair(h, 12)));
   assert.equal(r.completed.length, 12);
+});
+
+test("a linked library instance accepts the same text edit standalone and in a batch without importing", async (t) => {
+  const h = await fixture(t, {proxy:true});
+  h.main.remote = true;
+  h.main.parent = null;
+  const standalone = { items: [{ nodeId: h.instance.id, properties: {"Label#1:1":"Before"} }] };
+  parse(await h.call("figma_set_instance_properties", standalone));
+  assert.equal(h.instance.componentProperties["Label#1:1"].value,"Before");
+  const result = parse(await h.batch([overrides(h)],summary));
+  assert.equal(result.completed[0].verifiedCount,1);
+  assert.equal(h.instance.componentProperties["Label#1:1"].value,"Transfer");
+  assert.equal(h.other.componentProperties["Label#1:1"].value,"Label");
+  assert.equal(h.instance.main,h.main);
+});
+
+const step = (id, action, input) => ({ id, action, input });
+const copyStep = nodeId => step("copy","duplicateNode",{nodeId,index:0});
+const bindStep = (...bindings) => step("bind","bindVariables",{bindings});
+const binding = (nodeId,field="visible") => ({nodeId,field,variableId:"VariableID:1:1"});
+test("batch duplicate, move, bind and indexed instance placement resolve references in order", async t => {
+  const h = await fixture(t,{proxy:true});
+  h.figma.variables = {getVariableByIdAsync:async id => ({id, resolvedType:"BOOLEAN"})};
+  const box = {from:"box"}, copy = {from:"copy"};
+  const steps = [
+    step("box","createFrame",{name:"Box",index:0,parentId:h.figma.currentPage.id}),
+    copyStep(h.icon.id),
+    step("move","moveResizeReparent",{nodeId:copy,parentId:box,index:0,x:9,width:88}),
+    bindStep(binding(copy)),
+    step("place","createComponentInstance",{componentId:h.main.id,parentId:box,index:0}),
+  ];
+  const r = parse(await h.batch(steps));
+  const copyId = r.completed[1].createdNodeIds[0];
+  const n = await h.figma.getNodeByIdAsync(copyId);
+  assert.deepEqual(r.completed[2].mutatedNodeIds,[copyId]);
+  assert.deepEqual(r.completed[3].mutatedNodeIds,[copyId]);
+  assert.equal(r.completed[3].verifiedCount,1);
+  assert.equal(n.boundVariables.visible.id,"VariableID:1:1");
+  assert.equal(n.width,88);
+  assert.equal(n.x,9);
+  assert.equal(n.parent,h.figma.currentPage.children[0]);
+  assert.deepEqual(n.parent.children.map(child=>child.id),[r.completed[4].createdNodeIds[0],copyId]);
+  assert.equal(h.undo,1);
+});
+
+test("batch can source a local main on another page of the same document only", async t => {
+  const h = await fixture(t);
+  const page = h.figma.currentPage;
+  const doc = h.figma.root = {type:"DOCUMENT",id:"0:0"};
+  const other = {type:"PAGE",id:"5:1",parent:doc};
+  page.parent = doc;
+  page.children.splice(page.children.indexOf(h.main),1);
+  h.main.parent = other;
+  const lookup = h.figma.getNodeByIdAsync;
+  h.figma.getNodeByIdAsync = async id => id === h.main.id ? h.main : lookup(id);
+  const create = step("place","createComponentInstance",{componentId:h.main.id,parentId:page.id,index:0});
+  const opts = {requireExtendedActions:true};
+  const out = parse(await h.batch([create,overrides(h,{nodeId:{from:"place"}})],opts));
+  const created = await lookup(out.completed[0].createdNodeIds[0]);
+  assert.equal(created.main,h.main);
+  assert.equal(created.parent,page);
+  assert.equal(page.children[0],created);
+  assert.equal(created.componentProperties["Label#1:1"].value,"Transfer");
+  for (const bad of [copyStep(h.main.id),step("move","moveResizeReparent",{nodeId:h.main.id,x:4}),
+    step("into","createFrame",{name:"No",parentId:h.main.id}),
+    step("foreign","createFrame",{name:"No",parentId:other.id,index:0}),bindStep(binding(h.main.id))]) {
+    assert.equal((await h.batch([bad],opts)).isError,true);
+  }
+  for (const parent of [null,{type:"DOCUMENT",id:"foreign"}]) {
+    other.parent=parent;
+    assert.equal((await h.batch([create],opts)).isError,true);
+  }
+  other.parent=doc;
+  h.main.remote=true;
+  assert.equal((await h.batch([create],opts)).isError,true);
+  assert.equal(h.figma.currentPage,page);
+  assert.equal(page.children.length,4);
+});
+
+test("binding verification and move failures stop the batch with recovery IDs", async t => {
+  const h = await fixture(t);
+  const n = h.instance;
+  n.setBoundVariable = () => {};
+  h.figma.variables = {getVariableByIdAsync:async id => ({id,resolvedType:"BOOLEAN"})};
+  const failed = parse(await h.batch([copyStep(h.icon.id),bindStep(binding(n.id)),rename(h)],summary),true);
+  assert.equal(failed.completed[0].createdNodeIds.length,1);
+  assert.deepEqual(failed.failed.uncertainNodeIds,[n.id]);
+  assert.equal(failed.unattempted[0].id,"rename");
+  const move = step("move","moveResizeReparent",{nodeId:n.id,index:80,x:1});
+  const second = parse(await h.batch([move,rename(h)],summary),true);
+  assert.match(second.failed.error,/index/);
+  assert.equal(n.x,0);
+  assert.equal(h.main.name,"Row");
+  h.figma.variables.getVariableByIdAsync = async id => {
+    h.figma.currentPage={...h.figma.currentPage,id:"9:1"};
+    return {id,resolvedType:"BOOLEAN"};
+  };
+  const page = parse(await h.batch([bindStep(binding(n.id))]),true);
+  assert.match(page.failed.error,/page/);
+});
+
+test("new actions enforce old limits, valid references, independent flags and fallback before dispatch", async t => {
+  const h = await fixture(t,{proxy:true,omit:["ordered-batch-edits-v1"]});
+  const id = h.instance.id;
+  for (const [steps,extra] of [[[copyStep(id)]], [[bindStep(binding(id))]], [[step("a","moveResizeReparent",{nodeId:id,x:1})]],
+    [[overrides(h)],{requireExtendedActions:true}], [[step("b","createFrame",{name:"Frame",index:0})]]]) {
+    assert.match(content(await h.batch(steps,extra)),/ordered-batch-edits-v1.*no command was sent/i);
+  }
+  assert.equal(h.events.length,0);
+  parse(await h.batch([overrides(h)]));
+  const newer=await fixture(t,{omit:["layer-index-v1"]});
+  assert.match(content(await newer.batch([copyStep(id)])),/layer-index-v1.*no command was sent/i);
+  const twelve=Array.from({length:12},(_,i)=>binding("10:"+i));
+  for (const steps of [[bindStep(binding(id),binding(id))],[bindStep(binding({from:"future"}))],
+    [bindStep(...twelve,binding(id))],[step("a","moveResizeReparent",{nodeId:id})],
+    [...Array.from({length:4},(_,i)=>({...bindStep(...twelve),id:"list"+i})),rename(newer)],
+    [step("bad","duplicateNode",{nodeId:id,script:"no"})]]) {
+    assert.equal((await newer.batch(steps)).isError,true);
+  }
+  assert.equal(newer.events.length,0);
 });

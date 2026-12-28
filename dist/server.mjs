@@ -31244,7 +31244,7 @@ var operationHardTimeoutMs = 30 * 6e4;
 var bridgeVersion = "1.1.6";
 var trackedCompositionCapability = "tracked-composition-v1";
 var compositionImageCapability = "composition-image-audit-v2";
-var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1"];
+var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1"];
 var exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join2(homedir(), "Pictures", "Figma MCP Exports");
 var preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join2(homedir(), ".figma-local-bridge");
 var preferencesPath = join2(preferencesDirectory, "preferences.json");
@@ -31856,6 +31856,11 @@ function featureCapabilities(name, input) {
   if (name === "queryPageNodes" && (input?.fields !== void 0 || input?.detail !== void 0 || input?.countOnly !== void 0)) required2.push("compact-nodes-v1");
   if (["createComponents", "setInstanceProperties"].includes(name) && input?.detail !== void 0) required2.push("compact-writes-v1");
   if (name === "readComponentProperties") required2.push("read-properties-v1");
+  if (name === "runBatch" && Array.isArray(input?.steps)) {
+    const indexed = input.steps.some((step) => step?.input?.index !== void 0);
+    if (input.requireExtendedActions || indexed || input.steps.some((step) => ["duplicateNode", "moveResizeReparent", "bindVariables"].includes(step?.action))) required2.push("ordered-batch-edits-v1");
+    if (indexed) required2.push("layer-index-v1");
+  }
   return required2;
 }
 function designEditTarget(name, input) {
@@ -31912,7 +31917,7 @@ function sendLocalCommand(name, input, timeoutMs = 3e4) {
       throw new Error("The target Figma connection or page changed. Confirm bridge status and inspect the page before running a batch; no command was sent.");
     }
     const { contextId: _, ...canvasInput } = input;
-    input = canvasInput;
+    input = session.info.capabilities.includes("ordered-batch-edits-v1") && canvasInput.steps.some((step) => ["createComponentInstance", "setInstanceProperties"].includes(step.action)) ? { ...canvasInput, extendedSources: true } : canvasInput;
   } else if (designCapability(name, input) || name === "queryPageNodes" && featureCapabilities(name, input).length) {
     input = designInputSchemas[name].parse(input);
   }
@@ -32093,8 +32098,11 @@ async function requireDesignOwner(name, input) {
   };
   features.forEach(requireCapability);
   if (design) requireCapability(design);
-  if (name === "runBatch") requireCapability(needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1");
-  else if (needsDesignSystemTools(name, input)) requireCapability("design-system-v1");
+  if (name === "runBatch") {
+    if (needsBatchV3(input)) requireCapability("ordered-batch-v3");
+    if (needsBatchV2(input)) requireCapability("ordered-batch-v2");
+    requireCapability("ordered-batch-v1");
+  } else if (needsDesignSystemTools(name, input)) requireCapability("design-system-v1");
   if ((features.length || design || name === "runBatch" && needsBatchV3(input)) && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
@@ -33400,18 +33408,20 @@ server.registerTool("figma_set_selection", {
     return failure(error51);
   }
 });
+var moveFields = {
+  nodeId,
+  index: layerIndex,
+  parentId: nodeId.optional().describe("Optional new current-page parent ID."),
+  x: external_exports.number().finite().min(-1e5).max(1e5).optional(),
+  y: external_exports.number().finite().min(-1e5).max(1e5).optional(),
+  width: external_exports.number().finite().min(1).max(1e5).optional(),
+  height: external_exports.number().finite().min(1).max(1e5).optional()
+};
+var hasMovement = (input) => input.parentId || input.index !== void 0 || input.x !== void 0 || input.y !== void 0 || input.width !== void 0 || input.height !== void 0;
 server.registerTool("figma_move_resize_reparent", {
   title: "Move, resize, or reparent a Figma node",
   description: "Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
-  inputSchema: external_exports.object({
-    nodeId,
-    index: layerIndex,
-    parentId: nodeId.optional().describe("Optional new current-page parent ID."),
-    x: external_exports.number().finite().min(-1e5).max(1e5).optional(),
-    y: external_exports.number().finite().min(-1e5).max(1e5).optional(),
-    width: external_exports.number().finite().min(1).max(1e5).optional(),
-    height: external_exports.number().finite().min(1).max(1e5).optional()
-  }).refine((input) => input.parentId || input.index !== void 0 || input.x !== void 0 || input.y !== void 0 || input.width !== void 0 || input.height !== void 0, "Provide at least one mutation.")
+  inputSchema: external_exports.object(moveFields).refine(hasMovement, "Provide at least one mutation.")
 }, async (input) => {
   try {
     return output(await sendCommand("moveResizeReparent", input));
@@ -33715,19 +33725,20 @@ server.registerTool("figma_place_local_image", {
     return failure(error51);
   }
 });
+var duplicateFields = {
+  nodeId,
+  name: external_exports.string().trim().min(1).max(200).optional(),
+  offsetX: external_exports.number().finite().min(-1e5).max(1e5).default(16),
+  offsetY: external_exports.number().finite().min(-1e5).max(1e5).default(16),
+  index: layerIndex,
+  parentId: nodeId.optional().describe("Optional current-page parent for the copy."),
+  x: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute x in the resulting parent."),
+  y: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute y in the resulting parent.")
+};
 server.registerTool("figma_duplicate_node", {
   title: "Duplicate a Figma node",
   description: "Duplicate an existing node or frame. By default the copy stays in its current parent, offset by offsetX/offsetY. Give parentId to place the copy in another frame, group, component or section, and x/y to position it there (coordinates relative to that parent; the offset is then not applied). The returned node ID identifies the duplicate.",
-  inputSchema: {
-    nodeId,
-    name: external_exports.string().trim().min(1).max(200).optional(),
-    offsetX: external_exports.number().finite().min(-1e5).max(1e5).default(16),
-    offsetY: external_exports.number().finite().min(-1e5).max(1e5).default(16),
-    index: layerIndex,
-    parentId: nodeId.optional().describe("Optional current-page parent for the copy."),
-    x: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute x in the resulting parent."),
-    y: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute y in the resulting parent.")
-  }
+  inputSchema: duplicateFields
 }, async (input) => {
   try {
     return output(await sendCommand("duplicateNode", input));
@@ -34271,16 +34282,17 @@ var bindableField = external_exports.enum([
   "fills",
   "strokes"
 ]);
+var bindingFields = {
+  nodeId,
+  field: bindableField,
+  variableId: tokenId,
+  paintIndex: external_exports.number().int().min(0).max(20).optional().describe("For fills/strokes: which paint to bind. Defaults to 0.")
+};
 server.registerTool("figma_bind_variables", {
   title: "Bind Figma variables to node properties",
   description: "Bind local variables to node properties: numeric fields (corner radius, spacing, padding, size limits, stroke weight, opacity, font size, line height, letter spacing), visible (BOOLEAN), characters (STRING), and fills/strokes (COLOR, solid paints). Every binding is validated first (node, field applicability, variable type) and the batch attempts to restore earlier bindings if a later one fails. cornerRadius binds all four corners. Max 200 bindings.",
   inputSchema: {
-    bindings: external_exports.array(external_exports.object({
-      nodeId,
-      field: bindableField,
-      variableId: tokenId,
-      paintIndex: external_exports.number().int().min(0).max(20).optional().describe("For fills/strokes: which paint to bind. Defaults to 0.")
-    })).min(1).max(200)
+    bindings: external_exports.array(external_exports.object(bindingFields)).min(1).max(200)
   }
 }, async (input) => {
   try {
@@ -34600,7 +34612,7 @@ var batchNodeRef = external_exports.strictObject({ from: batchStepId, index: ext
 var batchNode = external_exports.union([nodeId, batchNodeRef]);
 var batchParallelFields = ["names", "descriptions", "descriptionMarkdowns"];
 var batchVariants = combineVariantsSchema.shape;
-var { index: _standaloneIndex, ...batchFrame } = createFrameSchema.shape;
+var batchFrame = createFrameSchema.shape;
 var batchInstance = createInstanceSchema.shape;
 var batchLayout = setLayoutSchema.shape;
 var { path: svgPath, parentId: _svgParent, ...svgPlacement } = svgFileFields;
@@ -34611,6 +34623,24 @@ var batchImport = (wire) => external_exports.strictObject({
   })
 });
 var batchActions = {
+  moveResizeReparent: {
+    schema: external_exports.strictObject({ ...moveFields, nodeId: batchNode, parentId: batchNode.optional() }).refine(hasMovement, "Provide at least one mutation."),
+    refs: (a) => [a.nodeId, a.parentId],
+    writes: () => 1,
+    outputs: () => 0
+  },
+  duplicateNode: {
+    schema: external_exports.strictObject({ ...duplicateFields, nodeId: batchNode, parentId: batchNode.optional() }),
+    refs: (a) => [a.nodeId, a.parentId],
+    writes: () => 1,
+    outputs: () => 1
+  },
+  bindVariables: {
+    schema: external_exports.strictObject({ bindings: external_exports.array(external_exports.strictObject({ ...bindingFields, nodeId: batchNode })).min(1).max(12) }),
+    refs: (a) => a.bindings.map((b) => b.nodeId),
+    writes: (a) => a.bindings.length,
+    outputs: () => 0
+  },
   importSvgFiles: {
     schema: batchImport(false),
     wireSchema: batchImport(true),
@@ -34648,8 +34678,9 @@ var batchActions = {
   },
   combineAsVariants: { schema: external_exports.strictObject({ ...batchVariants, componentIds: external_exports.array(batchNode).min(1).max(12) }), refs: (a) => a.componentIds, writes: (a) => a.componentIds.length + 1, outputs: () => 1 },
   createComponentInstance: {
-    // Only same-page local components/sets in an ordered batch. No library imports.
+    // Never accept an import key. The plugin verifies document ancestry.
     schema: external_exports.strictObject({
+      index: layerIndex,
       name: batchInstance.name,
       x: batchInstance.x,
       y: batchInstance.y,
@@ -34680,6 +34711,8 @@ function validateBatchFields({ action, input }, issue2) {
   }
 }
 function acceptsBatchSource(action, fieldIndex, source) {
+  if (source === "duplicateNode") return true;
+  if (["moveResizeReparent", "duplicateNode"].includes(action) && fieldIndex === 1) return ["createFrame", "createComponents"].includes(source);
   if (action === "importSvgFiles" || action === "createComponents") return source === "createFrame";
   if (action === "setInstanceProperties") return source === "createComponentInstance";
   if (action === "combineAsVariants") return source === "createComponents";
@@ -34688,6 +34721,7 @@ function acceptsBatchSource(action, fieldIndex, source) {
   return true;
 }
 var batchSchema = (wire) => external_exports.strictObject({
+  requireExtendedActions: external_exports.literal(true).optional().describe("Require ordered-batch-edits-v1 before dispatch for same-file components on another page or placed library instances."),
   contextId: external_exports.uuid().describe("Copy plugin.batchContextId from a fresh figma_bridge_status result. Expires on reconnect."),
   pageId: nodeId.describe("The page ID confirmed by figma_bridge_status."),
   steps: external_exports.array(batchStep(wire)).min(1).max(24, {
@@ -34695,7 +34729,7 @@ var batchSchema = (wire) => external_exports.strictObject({
   }).describe("Every step requires id, action and input. Put action arguments inside input."),
   detail: external_exports.literal("summary").optional().describe("Compact successful steps. Failures always retain full ID lists."),
   includeIds: external_exports.array(batchStepId).min(1).max(24).optional().describe("Retain IDs for these step IDs in a summary.")
-}).superRefine(({ steps, detail, includeIds }, ctx) => {
+}).superRefine(({ steps, detail, includeIds, pageId }, ctx) => {
   const previous = /* @__PURE__ */ new Map();
   const consumed = /* @__PURE__ */ new Set();
   let imports = 0;
@@ -34733,7 +34767,8 @@ var batchSchema = (wire) => external_exports.strictObject({
     const targets = /* @__PURE__ */ new Set();
     for (const [fieldIndex, value] of spec.refs(step.input).entries()) {
       if (value === void 0) continue;
-      const key = JSON.stringify(value);
+      const binding = step.input.bindings?.[fieldIndex];
+      const key = binding ? JSON.stringify([value, binding.field, ["fills", "strokes"].includes(binding.field) ? binding.paintIndex ?? 0 : 0]) : JSON.stringify(value);
       if (targets.has(key)) issue2("A batch action cannot repeat the same target.");
       targets.add(key);
       if (typeof value === "string") continue;
@@ -34744,7 +34779,11 @@ var batchSchema = (wire) => external_exports.strictObject({
       else if (!acceptsBatchSource(step.action, fieldIndex, source.action)) issue2(`Incompatible reference from ${source.action} to ${step.action}.`);
       else if (step.action === "setConstraints" && source.topLevel) issue2("A top-level layer has no containing frame for constraints. Specify a parentId when creating the layer.");
     }
-    const topLevel = ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
+    if (step.action === "moveResizeReparent" && step.input.parentId && step.input.nodeId?.from) {
+      const original = previous.get(step.input.nodeId.from);
+      if (original && original.count === 1) original.topLevel = step.input.parentId === pageId;
+    }
+    const topLevel = step.input.parentId === pageId || ["createFrame", "createComponentInstance", "importSvgFiles"].includes(step.action) && !step.input.parentId;
     previous.set(step.id, { action: step.action, count, topLevel });
   });
   const writes = batchWrites(steps);
@@ -34808,7 +34847,7 @@ function requireBatchResult(input, result) {
   const matches = (entry, step) => step && entry?.id === step.id && entry.action === step.action;
   if (typeof result?.ok !== "boolean" || result.pageId !== input.pageId || !Array.isArray(result.completed) || !Array.isArray(result.unattempted)) invalid();
   const known = /* @__PURE__ */ new Map();
-  const strict = needsBatchV2(input) || designCapability("runBatch", input) !== void 0;
+  const strict = needsBatchV2(input) || designCapability("runBatch", input) !== void 0 || featureCapabilities("runBatch", input).length > 0;
   const resolve = (ref) => typeof ref === "object" ? known.get(ref.from)?.ids[ref.index] : ref;
   for (const [i, entry] of result.completed.entries()) {
     const step = input.steps[i];
@@ -34816,17 +34855,17 @@ function requireBatchResult(input, result) {
     const spec = batchActions[step.action];
     const count = spec.outputs(step.input, known);
     if (entry.createdNodeIds.length !== count) invalid();
-    const verified = step.action === "setInstanceProperties" ? step.input.items.length : step.action === "importSvgFiles" || step.input.nodeIds?.allFrom ? count : void 0;
+    const verified = step.action === "bindVariables" ? step.input.bindings.length : step.action === "setInstanceProperties" ? step.input.items.length : step.action === "importSvgFiles" || step.input.nodeIds?.allFrom ? count : void 0;
     if (strict && (entry.verifiedCount !== verified || entry.uncertainNodeIds !== void 0 || entry.error !== void 0 || entry.ok === false)) invalid();
     const targets = spec.refs(step.input).map(resolve);
-    let expected = step.action === "combineAsVariants" ? [...entry.createdNodeIds, ...targets] : ["setLayout", "renameNodes", "setInstanceProperties"].includes(step.action) ? targets : [];
+    let expected = step.action === "moveResizeReparent" ? [targets[0]] : step.action === "bindVariables" ? [...new Set(targets)] : step.action === "combineAsVariants" ? [...entry.createdNodeIds, ...targets] : ["setLayout", "renameNodes", "setInstanceProperties"].includes(step.action) ? targets : [];
     if (step.action === "setConstraints") {
       const readback = batchConstraintReadback.safeParse(entry).data;
       if (!readback || readback.nodeId !== targets[0]) invalid();
       expected = constraintsChanged(step.input, readback, invalid) ? targets : [];
     }
     if (entry.mutatedNodeIds.some((id) => !expected.includes(id)) || step.action !== "renameNodes" && entry.mutatedNodeIds.length !== expected.length) invalid();
-    if (step.action === "setInstanceProperties" && entry.mutatedNodeIds.some((id, i2) => id !== targets[i2])) invalid();
+    if (["setInstanceProperties", "bindVariables"].includes(step.action) && entry.mutatedNodeIds.some((id, i2) => id !== expected[i2])) invalid();
     known.set(step.id, { count, ids: entry.createdNodeIds });
   }
   const firstIncomplete = result.completed.length;
@@ -34844,8 +34883,9 @@ function requireBatchResult(input, result) {
       const uncertain = failed.uncertainNodeIds ?? [];
       if (created.length > batchActions[step.action].outputs(step.input, known)) invalid();
       if (!failed.mayHaveChangedCanvas && (created.length || mutated.length || uncertain.length)) invalid();
-      if (step.action === "setInstanceProperties" || step.action === "setConstraints") {
+      if (["setInstanceProperties", "setConstraints", "moveResizeReparent", "bindVariables"].includes(step.action)) {
         const targets = batchActions[step.action].refs(step.input).map(resolve);
+        if (step.action === "moveResizeReparent") targets.length = 1;
         if ([...mutated, ...uncertain].some((id) => !targets.includes(id))) invalid();
       }
     }
@@ -34869,7 +34909,7 @@ function batchOutput(input, result) {
 }
 server.registerTool("figma_run_batch", {
   title: "Run ordered Figma actions in one batch",
-  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin. Group repeated edits in one step when the action supports a list. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Use setConstraints with constraints-v1 on both sides. For auto-layout overlays, explicitly set layoutPositioning to ABSOLUTE with setLayout first. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect what landed before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
+  description: "Run 1-24 ordered actions and up to 48 direct node writes after figma_bridge_status. Above 12 steps or 32 writes requires ordered-batch-v3 on the bridge owner and plugin. Group repeated edits in one step when the action supports a list. Each step is {id, action, input}. Nest arguments in input, e.g. {id:'name', action:'renameNodes', input:{renames:[...]}}. Use a verified ID or {from: 'earlierStep', index: 0} in node target or parent fields for a compatible earlier output. Use setConstraints with constraints-v1 on both sides. With ordered-batch-edits-v1 use moveResizeReparent, duplicateNode or bindVariables. Indexed positioning also requires layer-index-v1. Set requireExtendedActions=true for local components on another page of this file or overrides on placed library instances. All writes stay on the confirmed page. For auto-layout overlays, explicitly set layoutPositioning to ABSOLUTE with setLayout first. Require expectedName for renames. With ordered-batch-v2, importSvgFiles can feed createComponents via nodeIds:{allFrom:stepId} once for up to 100 files. Use setInstanceProperties to edit linked instances and detail=summary with includeIds for selected steps. For instance overrides, use exact keys and literal local component IDs on this page for swaps. Select variants with variantProperties. Stops at the first failure with full recovery IDs and skipped steps. Earlier edits remain. Inspect what landed before retrying. Does not run scripts, switch pages, import libraries, or delete nodes.",
   inputSchema: batchToolSchema
 }, async (input) => {
   try {

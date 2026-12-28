@@ -1302,6 +1302,7 @@ test("design edits reject an old owner before forwarding and identify the target
     await assert.rejects(proxy.sendCommand(name, args), /Owner lacks constraints-v1.*PID 101.*no command was sent/i);
   }
   assert.equal(commands, 0);
+  await assert.rejects(proxy.sendCommand("runBatch", { steps: [{ action: "duplicateNode", input: {nodeId:"1:2"} }] }), /Owner lacks ordered-batch-edits-v1/);
   capabilities.push("constraints-v1");
   await assert.rejects(proxy.sendCommand("setConstraints", input), /unknown.*1:2/);
   await assert.rejects(proxy.sendCommand("setInstanceExposure", { instanceId: "1:2" }), /unknown.*1:2/);
