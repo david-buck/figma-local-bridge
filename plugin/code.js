@@ -168,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "layer-index-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -1160,6 +1160,46 @@ function appendToParent(node, parentId) {
   parent.appendChild(node);
 }
 
+// Plan against the original sibling list before clone/create implicitly inserts
+// anything. Re-read the actual list when applying, including for a new page node.
+function planPlacement(input, { source, copy = false, type = source?.type, component } = {}) {
+  const { index, parentId } = input;
+  const parent = parentId && parentId !== figma.currentPage.id ? pageNode(parentId)
+    : parentId ? figma.currentPage : source?.parent ?? figma.currentPage;
+  for (let ancestor = source?.parent; ancestor; ancestor = ancestor.parent) {
+    if (ancestor.type === "INSTANCE" || ancestor.remote) throw new Error("Cannot restructure protected instance or library children.");
+  }
+  for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+    if (ancestor.type === "INSTANCE" || ancestor.remote || ancestor.type === "SLOT") throw new Error("Cannot insert into a protected instance, slot or library.");
+    if ((source && ancestor.id === source.id) || (component && ancestor.id === component.id)) throw new Error("Cannot create a parenting or component cycle.");
+    if (ancestor.type === "COMPONENT" && ["COMPONENT", "COMPONENT_SET"].includes(type)) throw new Error("Cannot nest main components.");
+  }
+  if (typeof parent?.appendChild !== "function") throw new Error("The supplied parent cannot contain children.");
+  if (source?.remote || type === "SLOT" || (parent.type === "COMPONENT_SET" && type !== "COMPONENT") ||
+      (type === "SECTION" && !["PAGE", "SECTION"].includes(parent.type))) {
+    throw new Error("This layer or destination has protected structure.");
+  }
+  if (index === undefined) return (node) => {
+    if (node.parent !== parent) parent.appendChild(node);
+  };
+  if (typeof parent.insertChild !== "function" || !["PAGE", "SECTION", "FRAME", "GROUP", "COMPONENT", "COMPONENT_SET"].includes(parent.type)) {
+    throw new Error("This parent does not support indexed insertion.");
+  }
+  const max = parent.children.length - (source && !copy && source.parent?.id === parent.id ? 1 : 0);
+  if (!Number.isSafeInteger(index) || index < 0 || index > max) throw new Error(`Invalid final index. Expected an integer from 0 to ${max} in parent ${parent.id}.`);
+  return (node) => {
+    const old = parent.children.findIndex((child) => child.id === node.id);
+    if (old === index) return;
+    // A host that indexes the gap before removing the child shifts it left
+    // by one on forward moves. Adjust only on that exact observed result.
+    parent.insertChild(index, node);
+    if (old >= 0 && old < index && parent.children[index - 1]?.id === node.id) parent.insertChild(index + 1, node);
+    if (parent.children[index]?.id !== node.id) {
+      throw new Error(`Could not verify index ${index} for ${node.id} in ${parent.id}. Inspect sibling order before retrying.`);
+    }
+  };
+}
+
 function hexToColor(hex) {
   const value = hex.slice(1);
   return {
@@ -1215,6 +1255,10 @@ function figmaTextCase(value = "original") {
 }
 
 async function createStyledText(input, parent) {
+  // A composed tree supplies its own parent. Standalone text uses the same
+  // preflight as shapes, and rechecks placement after the font lookup.
+  const pageId = figma.currentPage.id;
+  if (!parent) planPlacement(input);
   const fonts = [{ family: input.fontFamily, style: input.fontStyle }];
   for (const span of input.spans ?? []) {
     fonts.push({ family: span.fontFamily ?? input.fontFamily, style: span.fontStyle ?? input.fontStyle });
@@ -1230,9 +1274,11 @@ async function createStyledText(input, parent) {
     }
   }
 
+  if (!parent && figma.currentPage.id !== pageId) throw new Error("Page changed during font loading.");
+  const place = parent ? (node) => parent.appendChild(node) : planPlacement(input);
   const node = figma.createText();
   try {
-    parent.appendChild(node);
+    place(node);
     node.name = input.name || input.text.replace(/\s+/g, " ").slice(0, 80) || "Text";
     node.fontName = fonts[0];
     node.fontSize = input.fontSize;
@@ -1642,6 +1688,8 @@ function validateBatchInstance(component, properties, loaded = false) {
 }
 
 async function createComponentInstance(input, checkContext) {
+  const pageId = figma.currentPage.id;
+  if (input.index !== undefined || input.parentId) planPlacement(input);
   let component;
   const hasVariantProperties = input.variantProperties && Object.keys(input.variantProperties).length > 0;
   if (input.componentId) {
@@ -1669,9 +1717,11 @@ async function createComponentInstance(input, checkContext) {
     await checkContext();
     validateBatchInstance(component, input.componentProperties);
   }
+  if (figma.currentPage.id !== pageId) throw new Error("The page changed during component lookup.");
+  const place = planPlacement(input, { component });
   const instance = component.createInstance();
   try {
-    appendToParent(instance, input.parentId);
+    place(instance);
     instance.name = input.name ?? propertyOwner(component).name;
     instance.x = input.x;
     instance.y = input.y;
@@ -1808,6 +1858,7 @@ function copyImageFill(input) {
 }
 
 function decodeBase64(value) {
+  if (typeof figma.base64Decode === "function") return figma.base64Decode(value);
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
@@ -1815,11 +1866,12 @@ function decodeBase64(value) {
 }
 
 function placeLocalImage(input) {
+  const place = planPlacement(input);
   const node = figma.createRectangle();
   try {
     node.name = input.name;
     node.resize(input.width, input.height);
-    appendToParent(node, input.parentId);
+    place(node);
     node.x = input.x;
     node.y = input.y;
     const image = figma.createImage(decodeBase64(input.imageBase64));
@@ -4042,12 +4094,11 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
 
   if (name === "moveResizeReparent") {
     const node = sceneNode(input.nodeId);
-    const parent = input.parentId ? pageNode(input.parentId) : null;
-    if (parent && !("appendChild" in parent)) throw new Error("The supplied parent cannot contain children.");
+    const place = input.parentId || input.index !== undefined ? planPlacement(input, { source: node }) : null;
     if (input.width !== undefined || input.height !== undefined) {
       if (!("resize" in node)) throw new Error("The target node cannot be resized.");
     }
-    if (parent && node.parent !== parent) parent.appendChild(node);
+    place?.(node);
     const imageResizeAdjustments = [];
     if (input.width !== undefined || input.height !== undefined) {
       const nextWidth = input.width ?? node.width;
@@ -4144,14 +4195,11 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   if (name === "duplicateNode") {
     const node = sceneNode(input.nodeId);
     if (!("clone" in node)) throw new Error("The target node cannot be duplicated.");
-    if (input.parentId) {
-      const parent = pageNode(input.parentId);
-      if (!("appendChild" in parent)) throw new Error("The supplied parent cannot contain children.");
-    }
+    const place = planPlacement(input, { source: node, copy: true });
     const duplicate = node.clone();
     try {
       duplicate.name = input.name ?? `${node.name} copy`;
-      if (input.parentId) appendToParent(duplicate, input.parentId);
+      if (input.parentId || input.index !== undefined) place(duplicate);
       if (input.x !== undefined || input.y !== undefined || input.parentId) {
         // Placed in a chosen parent or at chosen coordinates: x/y are in the parent's space and the offset is not applied.
         if (input.x !== undefined) duplicate.x = input.x;
@@ -4161,8 +4209,7 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
         duplicate.y += input.offsetY;
       }
     } catch (error) {
-      if (!duplicate.removed) duplicate.remove();
-      throw error;
+      removeFailedCreation(duplicate, error);
     }
     focus(duplicate);
     return { sourceNodeId: node.id, createdNodeIds: [duplicate.id], node: serializeNode(duplicate) };
@@ -4191,11 +4238,12 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   }
 
   if (name === "createFrame") {
+    const place = planPlacement(input);
     const node = figma.createFrame();
     try {
       node.name = input.name;
       node.resize(input.width, input.height);
-      appendToParent(node, input.parentId);
+      place(node);
       node.x = input.x;
       node.y = input.y;
       await applyVisualStyle(node, input);
@@ -4211,7 +4259,7 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   if (name === "createText") {
     let node;
     try {
-      node = await createStyledText(input, pageNode(input.parentId));
+      node = await createStyledText(input);
       focus(node);
       return { createdNodeIds: [node.id], node: serializeNode(node) };
     } catch (error) {
@@ -4221,11 +4269,12 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   }
 
   if (name === "createRectangle" || name === "createEllipse") {
+    const place = planPlacement(input);
     const node = name === "createRectangle" ? figma.createRectangle() : figma.createEllipse();
     try {
       node.name = input.name;
       node.resize(input.width, input.height);
-      appendToParent(node, input.parentId);
+      place(node);
       node.x = input.x;
       node.y = input.y;
       await applyVisualStyle(node, input);
@@ -4237,10 +4286,11 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   }
 
   if (name === "importSvg") {
+    const place = planPlacement(input);
     const node = figma.createNodeFromSvg(input.svg);
     try {
       node.name = input.name;
-      appendToParent(node, input.parentId);
+      place(node);
       resizeSvg(node, input);
       node.x = input.x;
       node.y = input.y;

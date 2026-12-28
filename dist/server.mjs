@@ -31244,7 +31244,7 @@ var operationHardTimeoutMs = 30 * 6e4;
 var bridgeVersion = "1.1.6";
 var trackedCompositionCapability = "tracked-composition-v1";
 var compositionImageCapability = "composition-image-audit-v2";
-var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"];
+var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "layer-index-v1"];
 var exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join2(homedir(), "Pictures", "Figma MCP Exports");
 var preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join2(homedir(), ".figma-local-bridge");
 var preferencesPath = join2(preferencesDirectory, "preferences.json");
@@ -31703,7 +31703,7 @@ var bridge = http.createServer(async (request, response) => {
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1e3 || timeoutMs > 6e5) return json2(response, 400, { error: "timeoutMs must be between 1000 and 600000." });
       if (body.tracked) {
         if (body.name === "runBatch") return json2(response, 400, { error: "Ordered batches are synchronous commands." });
-        if (designCapability(body.name, body.input)) return json2(response, 400, { error: "Design-system commands cannot be tracked." });
+        if (designCapability(body.name, body.input) || featureCapabilities(body.name, body.input).length) return json2(response, 400, { error: "Design-system commands cannot be tracked." });
         const result = await sendTrackedLocalCommand(body.name, body.input, {
           operationId: body.operationId,
           waitForCompletion: body.waitForCompletion !== false,
@@ -31838,6 +31838,23 @@ function designCapability(name, input) {
   if (name === "setConstraints" || name === "runBatch" && Array.isArray(input?.steps) && input.steps.some((step) => step?.action === "setConstraints")) return "constraints-v1";
   if (["setVariableMode", "setInstanceExposure", "addVariantInteractions"].includes(name) || name === "queryPageNodes" && (input?.nodeIds !== void 0 || input?.collectionId !== void 0)) return "design-system-v2";
 }
+function featureCapabilities(name, input) {
+  const required2 = [];
+  if (input?.index !== void 0 && [
+    "moveResizeReparent",
+    "duplicateNode",
+    "createComponentInstance",
+    "createFrame",
+    "createText",
+    "createRectangle",
+    "createEllipse",
+    "importSvg",
+    "placeLocalImage"
+  ].includes(name)) {
+    required2.push("layer-index-v1");
+  }
+  return required2;
+}
 function designEditTarget(name, input) {
   if (name === "setVariableMode" || name === "setConstraints") return input.nodeId;
   if (name === "setInstanceExposure") return input.instanceId;
@@ -31859,8 +31876,8 @@ function smallBatchLimit({ steps }) {
   return `Requested ${steps.length} steps and ${batchWrites(steps)} direct writes. Split into calls of at most 12 steps and 32 direct writes. Nothing was written.`;
 }
 function checkDesignPlugin(name, input, info) {
-  const capability = designCapability(name, input);
-  if (capability && !info?.capabilities?.includes(capability)) {
+  for (const capability of [designCapability(name, input), ...featureCapabilities(name, input)]) {
+    if (!capability || info?.capabilities?.includes(capability)) continue;
     throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks ${capability}. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
   }
   if (name === "runBatch" && needsBatchV3(input) && !info?.capabilities?.includes("ordered-batch-v3")) {
@@ -32063,17 +32080,19 @@ function ownerRestartHint(owner, missingCapability = true) {
 }
 async function requireDesignOwner(name, input) {
   const design = designCapability(name, input);
-  if (!design && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
+  const features = featureCapabilities(name, input);
+  if (!features.length && !design && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await proxyOwnerStatus();
   const requireCapability = (capability) => {
     if (status.bridge.capabilities?.includes(capability)) return;
     const limit = capability === "ordered-batch-v3" ? `${smallBatchLimit(input)} ` : "";
     throw new Error(`Owner lacks ${capability}. ${limit}${ownerRestartHint(status.bridge)} No command was sent.`);
   };
+  features.forEach(requireCapability);
   if (design) requireCapability(design);
   if (name === "runBatch") requireCapability(needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1");
-  else if (!design) requireCapability("design-system-v1");
-  if ((design || name === "runBatch" && needsBatchV3(input)) && status.connected) checkDesignPlugin(name, input, status.plugin);
+  else if (needsDesignSystemTools(name, input)) requireCapability("design-system-v1");
+  if ((features.length || design || name === "runBatch" && needsBatchV3(input)) && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
   const status = await proxyOwnerStatus();
@@ -32342,6 +32361,7 @@ var tokenId = external_exports.string().trim().min(1).max(300);
 var hexColor = external_exports.string().regex(/^#[0-9a-fA-F]{6}$/, "Use a six-digit hex colour such as #334455.");
 var opacity = external_exports.number().finite().min(0).max(1);
 var collisionPolicy = external_exports.enum(["reject", "report", "ignore"]);
+var layerIndex = external_exports.number().int().nonnegative().optional().describe("Final child position, 0 at the back. Requires layer-index-v1 on both owner and plugin. Omit to keep the usual order.");
 var position = {
   x: external_exports.number().finite().min(-1e5).max(1e5).default(0),
   y: external_exports.number().finite().min(-1e5).max(1e5).default(0)
@@ -33376,12 +33396,13 @@ server.registerTool("figma_move_resize_reparent", {
   description: "Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
   inputSchema: external_exports.object({
     nodeId,
+    index: layerIndex,
     parentId: nodeId.optional().describe("Optional new current-page parent ID."),
     x: external_exports.number().finite().min(-1e5).max(1e5).optional(),
     y: external_exports.number().finite().min(-1e5).max(1e5).optional(),
     width: external_exports.number().finite().min(1).max(1e5).optional(),
     height: external_exports.number().finite().min(1).max(1e5).optional()
-  }).refine((input) => input.parentId || input.x !== void 0 || input.y !== void 0 || input.width !== void 0 || input.height !== void 0, "Provide at least one mutation.")
+  }).refine((input) => input.parentId || input.index !== void 0 || input.x !== void 0 || input.y !== void 0 || input.width !== void 0 || input.height !== void 0, "Provide at least one mutation.")
 }, async (input) => {
   try {
     return output(await sendCommand("moveResizeReparent", input));
@@ -33613,6 +33634,7 @@ var createInstanceSchema = external_exports.object({
   componentKey: external_exports.string().trim().min(1).max(300).optional(),
   variantProperties: external_exports.record(external_exports.string(), external_exports.string()).optional().describe(`Pick a variant by its property values, such as {size: "md", state: "default"}. With a component set ID, unspecified properties use the set's default variant. With a variant's ID, they keep that variant's values.`),
   componentProperties: external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.boolean()])).optional(),
+  index: layerIndex,
   parentId: nodeId.optional(),
   name: external_exports.string().trim().min(1).max(200).optional(),
   ...position
@@ -33670,6 +33692,7 @@ server.registerTool("figma_place_local_image", {
     width: external_exports.number().finite().min(1).max(1e4),
     height: external_exports.number().finite().min(1).max(1e4),
     ...position,
+    index: layerIndex,
     parentId: nodeId.optional(),
     scaleMode: external_exports.enum(["FILL", "FIT", "CROP", "TILE"]).default("FILL"),
     imageTransform: imageTransform.optional(),
@@ -33691,6 +33714,7 @@ server.registerTool("figma_duplicate_node", {
     name: external_exports.string().trim().min(1).max(200).optional(),
     offsetX: external_exports.number().finite().min(-1e5).max(1e5).default(16),
     offsetY: external_exports.number().finite().min(-1e5).max(1e5).default(16),
+    index: layerIndex,
     parentId: nodeId.optional().describe("Optional current-page parent for the copy."),
     x: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute x in the resulting parent."),
     y: external_exports.number().finite().min(-1e5).max(1e5).optional().describe("Absolute y in the resulting parent.")
@@ -33718,6 +33742,7 @@ var createFrameSchema = external_exports.object({
   width: external_exports.number().finite().min(1).max(1e4).default(320),
   height: external_exports.number().finite().min(1).max(1e4).default(180),
   ...position,
+  index: layerIndex,
   parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
   layout: external_exports.enum(["none", "horizontal", "vertical"]).default("none"),
   itemSpacing: external_exports.number().finite().min(0).max(1e3).default(0),
@@ -33767,6 +33792,7 @@ server.registerTool("figma_create_text", {
     fontSize: external_exports.number().finite().min(1).max(1e3).default(16),
     textCase: textCase.default("original").describe("Figma typographic case. Keep the text value in natural case and use this for uppercase, lowercase, title case, or small caps."),
     ...position,
+    index: layerIndex,
     parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
     width: external_exports.number().finite().min(1).max(1e4).optional().describe("Sets a fixed text width and wraps content to height."),
     textAlign: external_exports.enum(["left", "center", "right"]).optional(),
@@ -33790,6 +33816,7 @@ var shapeSchema = {
   width: external_exports.number().finite().min(1).max(1e4),
   height: external_exports.number().finite().min(1).max(1e4),
   ...position,
+  index: layerIndex,
   parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
   ...visualStyle
 };
@@ -33823,6 +33850,7 @@ server.registerTool("figma_import_svg", {
     svg: external_exports.string().trim().min(20).max(2e5).refine((value) => /^<svg[\s>]/i.test(value), "SVG content must begin with an <svg> element.").refine((value) => !/<\s*(script|iframe|foreignObject)\b/i.test(value), "SVG may not contain scripts, iframes, or foreignObject elements.").refine((value) => !/\son\w+\s*=/i.test(value), "SVG may not contain event handlers.").optional(),
     path: external_exports.string().trim().min(1).max(1e3).optional().describe("Absolute path to an .svg file, as an alternative to inline svg."),
     ...position,
+    index: layerIndex,
     parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
     width: external_exports.number().finite().min(1).max(1e4).optional().describe("Target width. If only one of width and height is given, the other follows the SVG's proportions."),
     height: external_exports.number().finite().min(1).max(1e4).optional(),
@@ -34528,7 +34556,7 @@ var batchNodeRef = external_exports.strictObject({ from: batchStepId, index: ext
 var batchNode = external_exports.union([nodeId, batchNodeRef]);
 var batchParallelFields = ["names", "descriptions", "descriptionMarkdowns"];
 var batchVariants = combineVariantsSchema.shape;
-var batchFrame = createFrameSchema.shape;
+var { index: _standaloneIndex, ...batchFrame } = createFrameSchema.shape;
 var batchInstance = createInstanceSchema.shape;
 var batchLayout = setLayoutSchema.shape;
 var { path: svgPath, parentId: _svgParent, ...svgPlacement } = svgFileFields;

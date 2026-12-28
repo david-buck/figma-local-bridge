@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Place, duplicate or reorder individual layers by final child index with `layer-index-v1`. See [supported tools and the Desktop check](docs/reference.md#layer-order).
+
 ## 1.1.0 — 2026-12-19
 
 **Build components in fewer calls.** An ordered batch can now import up to 100 approved local SVGs and turn them into named, described Figma components. Later steps can refer to earlier results, and the batch can apply guarded property overrides to an existing instance. Check that both the bridge and plugin report `ordered-batch-v2` before using these actions.

@@ -13,14 +13,22 @@ const pluginPath = new URL("../../plugin/code.js", import.meta.url);
 
 export function resetDocument(host) {
   const page = { id: "0:1", type: "PAGE", name: "Synthetic", selection: [], children: [],
-    appendChild(node) { node.parent = this; this.children.push(node); },
+    appendChild(node) { this.insertChild(this.children.length, node); },
+    insertChild(index, node) {
+      const old = node.parent?.children.indexOf(node) ?? -1;
+      if (old >= 0) node.parent.children.splice(old, 1);
+      if (node.parent === this && old >= 0 && old < index && !host.removeFirst) index--;
+      this.children.splice(index, 0, node);
+      node.parent = this;
+    },
     findOne(test) { host.scans++; return this.children.find(test) ?? null; } };
   let next = 0;
   function add(type, name, fields) {
     const id = "1:" + ++next;
     const node = { type, id, name, x: 0, y: 0, width: 24, height: 24, children: [], visible: true,
       get absoluteBoundingBox() { return { x: this.x, y: this.y, width: this.width, height: this.height }; },
-      remove() { if (host.keepRemoved) throw Error("Removal failed"); this.removed = true; page.children.splice(page.children.indexOf(this), 1); },
+      remove() { if (host.keepRemoved) throw Error("Removal failed"); this.removed = true; this.parent.children.splice(this.parent.children.indexOf(this), 1); },
+      clone() { return add(this.type, this.name, { x: this.x, y: this.y }); },
       resize(w, h) { this.width = w; this.height = h; }, ...fields };
     page.appendChild(node);
     return node;
@@ -51,6 +59,16 @@ export function resetDocument(host) {
   Object.assign(host, { main, instance, other, icon, scans: 0, conversions: 0, imports: 0, undo: 0,
     keepRemoved: false, failConversion: 0, failImport: 0, changeDescription: false, events: [] });
   Object.assign(host.figma, {
+    createFrame: () => add("FRAME", "Frame", { appendChild: page.appendChild, insertChild: page.insertChild }),
+    createRectangle: () => add("RECTANGLE", "Rectangle"),
+    createEllipse: () => add("ELLIPSE", "Ellipse"),
+    createText: () => add("TEXT", "Text"),
+    loadFontAsync: async () => {},
+    base64Decode: (value) => Uint8Array.from(Buffer.from(value, "base64")),
+    createImage(bytes) {
+      host.imageBytes = bytes;
+      return { hash: "test-image" };
+    },
     currentPage: page, commitUndo() { host.undo++; },
     getNodeByIdAsync: async (id) => page.children.find((node) => node.id === id) ?? null,
     createNodeFromSvg(svg) {
@@ -70,7 +88,7 @@ export function resetDocument(host) {
 }
 
 export async function openHost({ bundle = serverPath, owner = bundle, plugin = pluginPath, proxy = false, legacy = false,
-  withoutLargeBatch = false, withoutConstraints = false } = {}) {
+  omit = [], withoutLargeBatch = false, withoutConstraints = false } = {}) {
   const socket = createServer();
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
   const port = socket.address().port;
@@ -106,6 +124,7 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
     let ready;
     const connected = new Promise((resolve) => { ready = resolve; });
     const omitted = new Set(legacy ? ["ordered-batch-v2", "design-system-v2", "ordered-batch-v3", "constraints-v1"] : []);
+    for (const cap of omit) omitted.add(cap);
     if (withoutLargeBatch) omitted.add("ordered-batch-v3");
     if (withoutConstraints) omitted.add("constraints-v1");
     const localFetch = async (url, options = {}) => {

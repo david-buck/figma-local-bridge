@@ -2,6 +2,9 @@
 // Document state below is synthetic. No Figma file or existing bridge is used.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { openHost } from "./support/batch-host.mjs";
 
 const mode = "figma_set_variable_mode";
@@ -688,4 +691,97 @@ test("targeted inspection bounds the summaries and rejects unrelated, oversized 
     await fails(h, query, { nodeIds }, /inconsistent design-system inspection/i);
   }
   assert.equal(h.undo, 0);
+});
+
+const move = "figma_move_resize_reparent";
+const duplicate = "figma_duplicate_node";
+const place = "figma_create_component_instance";
+test("indexed standalone writes use final back-to-front positions and handle implicit insertion", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const page = h.figma.currentPage;
+  const nodeId = h.instance.id;
+  for (const removeFirst of [false, true]) {
+    h.removeFirst = removeFirst;
+    for (const index of [0, 2, 3, 1, 1]) {
+      await ok(h, move, { nodeId, index });
+      assert.equal(page.children[index].id, nodeId);
+    }
+  }
+  const parent = h.add("FRAME", page, { appendChild: page.appendChild, insertChild: page.insertChild });
+  const parentId = parent.id;
+  const rect = await ok(h, "figma_create_rectangle", { parentId, index: 0, name: "Rect", width: 10, height: 10 });
+  await ok(h, move, { parentId, nodeId, index: 1 });
+  const copy = await ok(h, duplicate, { nodeId, index: 0 });
+  assert.equal(copy.node.x, 16);
+  const added = await ok(h, place, { componentId: h.icon.id, parentId, index: 1 });
+  assert.deepEqual(parent.children.map(n => n.id), [copy.node.id, added.instanceId, rect.node.id, nodeId]);
+  await ok(h, move, { nodeId, parentId: page.id, index: 0 });
+  assert.equal(page.children[0].id, nodeId);
+  const frame = await ok(h, "figma_create_frame", { name: "Top" });
+  assert.equal(page.children.at(-1).id, frame.node.id);
+  const atBack = await ok(h, duplicate, { nodeId: h.icon.id, index: 0, parentId, x: 10 });
+  assert.equal(parent.children[0].id, atBack.node.id);
+  assert.equal(atBack.node.x, 10);
+});
+
+test("text, shapes, SVG and image placement share the original parent budget and native image decoder", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const page = h.figma.currentPage;
+  const dir = await mkdtemp(join(tmpdir(), "bridge-placement-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "sample.png");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  await writeFile(path, png);
+  const shape = { name: "Test", width: 10, height: 10 };
+  for (const [tool, args] of [
+    ["figma_create_text", { text: "Title", parentId: page.id }],
+    ["figma_create_ellipse", shape],
+    ["figma_import_svg", { ...shape, svg: '<svg width="10" height="10"><circle cx="4" cy="4" r="3"/></svg>' }],
+    ["figma_place_local_image", { ...shape, path }],
+  ]) {
+    const count = page.children.length;
+    await fails(h, tool, { ...args, index: count + 1 }, /invalid final index/i);
+    assert.equal(page.children.length, count);
+    const result = await ok(h, tool, { ...args, index: 1 });
+    assert.equal(page.children[1].id, result.createdNodeIds[0]);
+  }
+  assert.equal(h.imports, 1);
+  assert.deepEqual(Buffer.from(h.imageBytes), png);
+  const count = page.children.length;
+  h.figma.loadFontAsync = async () => { h.figma.currentPage = { ...page, id: "9:1" }; };
+  await fails(h, "figma_create_text", { text: "Test", index: 0 }, /page changed/i);
+  assert.equal(page.children.length, count);
+});
+
+test("invalid and protected placements fail before clone, creation, reparent, move or resize", async (t) => {
+  const h = await fixture(t);
+  const page = h.figma.currentPage;
+  const child = h.add("FRAME", h.instance, { insertChild: page.insertChild, appendChild: page.appendChild });
+  const nodeId = h.icon.id;
+  const before = page.children.slice();
+  let creations = 0;
+  h.icon.createInstance = h.icon.clone = h.figma.createFrame = () => { creations++; throw Error("unexpected"); };
+  for (const index of [-1, 1.5, "0", null]) await fails(h, move, { nodeId, index });
+  assert.equal(h.events.length, 0);
+  await fails(h, move, { nodeId, x: 9, width: 3, index: before.length }, /index/);
+  await fails(h, move, { nodeId: child.id, index: 0 }, /protected/);
+  await fails(h, move, { nodeId: h.instance.id, parentId: child.id, index: 0 }, /cycle|protected/);
+  await fails(h, duplicate, { nodeId, index: 9 }, /index/);
+  await fails(h, place, { componentId: nodeId, index: 9 }, /index/);
+  await fails(h, "figma_create_frame", { name: "No", parentId: child.id, index: 0 }, /protected/);
+  assert.equal(creations, 0);
+  assert.equal(h.icon.x, 0);
+  assert.equal(h.icon.width, 24);
+  assert.deepEqual(page.children, before);
+});
+
+test("older plugin refuses indexed tools before dispatch while unindexed calls still work", async (t) => {
+  const h = await fixture(t, { proxy: true, omit: ["layer-index-v1"] });
+  for (const [name, args] of [[move, {nodeId:h.main.id}], [duplicate, {nodeId:h.main.id}],
+    [place, {componentId:h.main.id}], ["figma_create_frame", {name:"Card"}]]) {
+    await fails(h, name, { ...args, index: 0 }, /layer-index-v1.*no command was sent/i);
+  }
+  assert.equal(h.events.length, 0);
+  await ok(h, move, { nodeId: h.main.id, x: 8 });
+  assert.equal(h.main.x, 8);
 });

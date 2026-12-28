@@ -706,7 +706,8 @@ for (const failure of ["parent", "properties", "result"]) {
     };
     figma.getNodeByIdAsync = async () => source;
     await assert.rejects(createComponentInstance({ componentId: source.id, parentId: failure === "parent" ? "missing" : undefined, x: 1, y: 2, componentProperties: { Variant: "invalid" } }));
-    assert.equal(instance.removed, true);
+    if (failure === "parent") assert.equal(instance, undefined);
+    else assert.equal(instance.removed, true);
     assert.deepEqual(page.children, [source, unrelated]);
   });
 }

@@ -22,7 +22,7 @@ const operationHardTimeoutMs = 30 * 60_000;
 const bridgeVersion = "1.1.6";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
-const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1"];
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "layer-index-v1"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -518,7 +518,7 @@ const bridge = http.createServer(async (request, response) => {
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 600_000) return json(response, 400, { error: "timeoutMs must be between 1000 and 600000." });
       if (body.tracked) {
         if (body.name === "runBatch") return json(response, 400, { error: "Ordered batches are synchronous commands." });
-        if (designCapability(body.name, body.input)) return json(response, 400, { error: "Design-system commands cannot be tracked." });
+        if (designCapability(body.name, body.input) || featureCapabilities(body.name, body.input).length) return json(response, 400, { error: "Design-system commands cannot be tracked." });
         const result = await sendTrackedLocalCommand(body.name, body.input, {
           operationId: body.operationId,
           waitForCompletion: body.waitForCompletion !== false,
@@ -671,6 +671,16 @@ function designCapability(name, input) {
       (name === "queryPageNodes" && (input?.nodeIds !== undefined || input?.collectionId !== undefined))) return "design-system-v2";
 }
 
+// Independent opt-ins can occur together (including in a batch).
+function featureCapabilities(name, input) {
+  const required = [];
+  if (input?.index !== undefined && ["moveResizeReparent", "duplicateNode", "createComponentInstance",
+      "createFrame", "createText", "createRectangle", "createEllipse", "importSvg", "placeLocalImage"].includes(name)) {
+    required.push("layer-index-v1");
+  }
+  return required;
+}
+
 function designEditTarget(name, input) {
   if (name === "setVariableMode" || name === "setConstraints") return input.nodeId;
   if (name === "setInstanceExposure") return input.instanceId;
@@ -701,8 +711,8 @@ function smallBatchLimit({ steps }) {
 }
 
 function checkDesignPlugin(name, input, info) {
-  const capability = designCapability(name, input);
-  if (capability && !info?.capabilities?.includes(capability)) {
+  for (const capability of [designCapability(name, input), ...featureCapabilities(name, input)]) {
+    if (!capability || info?.capabilities?.includes(capability)) continue;
     throw new Error(`The Figma plugin (version ${info?.pluginVersion ?? "unknown"}) lacks ${capability}. Reopen Local MCP Bridge from the updated manifest and recheck plugin.capabilities in figma_bridge_status. No command was sent.`);
   }
   if (name === "runBatch" && needsBatchV3(input) && !info?.capabilities?.includes("ordered-batch-v3")) {
@@ -919,17 +929,19 @@ function ownerRestartHint(owner, missingCapability = true) {
 
 async function requireDesignOwner(name, input) {
   const design = designCapability(name, input);
-  if (!design && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
+  const features = featureCapabilities(name, input);
+  if (!features.length && !design && name !== "runBatch" && !needsDesignSystemTools(name, input)) return;
   const status = await proxyOwnerStatus();
   const requireCapability = (capability) => {
     if (status.bridge.capabilities?.includes(capability)) return;
     const limit = capability === "ordered-batch-v3" ? `${smallBatchLimit(input)} ` : "";
     throw new Error(`Owner lacks ${capability}. ${limit}${ownerRestartHint(status.bridge)} No command was sent.`);
   };
+  features.forEach(requireCapability);
   if (design) requireCapability(design);
   if (name === "runBatch") requireCapability(needsBatchV3(input) ? "ordered-batch-v3" : needsBatchV2(input) ? "ordered-batch-v2" : "ordered-batch-v1");
-  else if (!design) requireCapability("design-system-v1");
-  if ((design || (name === "runBatch" && needsBatchV3(input))) && status.connected) checkDesignPlugin(name, input, status.plugin);
+  else if (needsDesignSystemTools(name, input)) requireCapability("design-system-v1");
+  if ((features.length || design || (name === "runBatch" && needsBatchV3(input))) && status.connected) checkDesignPlugin(name, input, status.plugin);
 }
 async function requireTrackedOwner() {
   const status = await proxyOwnerStatus();
@@ -1220,6 +1232,8 @@ const tokenId = z.string().trim().min(1).max(300);
 const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, "Use a six-digit hex colour such as #334455.");
 const opacity = z.number().finite().min(0).max(1);
 const collisionPolicy = z.enum(["reject", "report", "ignore"]);
+const layerIndex = z.number().int().nonnegative().optional()
+  .describe("Final child position, 0 at the back. Requires layer-index-v1 on both owner and plugin. Omit to keep the usual order.");
 const position = {
   x: z.number().finite().min(-100_000).max(100_000).default(0),
   y: z.number().finite().min(-100_000).max(100_000).default(0),
@@ -2194,12 +2208,12 @@ server.registerTool("figma_move_resize_reparent", {
   description: "Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
   inputSchema: z.object({
     nodeId,
-    parentId: nodeId.optional().describe("Optional new current-page parent ID."),
+    index: layerIndex, parentId: nodeId.optional().describe("Optional new current-page parent ID."),
     x: z.number().finite().min(-100_000).max(100_000).optional(),
     y: z.number().finite().min(-100_000).max(100_000).optional(),
     width: z.number().finite().min(1).max(100_000).optional(),
     height: z.number().finite().min(1).max(100_000).optional(),
-  }).refine((input) => input.parentId || input.x !== undefined || input.y !== undefined || input.width !== undefined || input.height !== undefined, "Provide at least one mutation."),
+  }).refine((input) => input.parentId || input.index !== undefined || input.x !== undefined || input.y !== undefined || input.width !== undefined || input.height !== undefined, "Provide at least one mutation."),
 }, async (input) => {
   try { return output(await sendCommand("moveResizeReparent", input)); } catch (error) { return failure(error); }
 });
@@ -2395,7 +2409,7 @@ const createInstanceSchema = z.object({
     componentKey: z.string().trim().min(1).max(300).optional(),
     variantProperties: z.record(z.string(), z.string()).optional().describe("Pick a variant by its property values, such as {size: \"md\", state: \"default\"}. With a component set ID, unspecified properties use the set's default variant. With a variant's ID, they keep that variant's values."),
     componentProperties: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(),
-    parentId: nodeId.optional(),
+    index: layerIndex, parentId: nodeId.optional(),
     name: z.string().trim().min(1).max(200).optional(),
     ...position,
   }).refine((input) => Number(Boolean(input.componentId)) + Number(Boolean(input.componentKey)) === 1, "Provide exactly one of componentId or componentKey.");
@@ -2441,7 +2455,7 @@ server.registerTool("figma_place_local_image", {
     path: z.string().trim().min(1).max(4_096).optional(),
     url: z.string().trim().min(1).max(8_192).optional().describe("HTTPS URL to an image. Only public IP destinations are fetched, with redirects revalidated."),
     name: z.string().trim().min(1).max(200), width: z.number().finite().min(1).max(10_000), height: z.number().finite().min(1).max(10_000),
-    ...position, parentId: nodeId.optional(), scaleMode: z.enum(["FILL", "FIT", "CROP", "TILE"]).default("FILL"), imageTransform: imageTransform.optional(), cornerRadius: z.number().finite().min(0).max(10_000).optional(), opacity: opacity.optional(),
+    ...position, index: layerIndex, parentId: nodeId.optional(), scaleMode: z.enum(["FILL", "FIT", "CROP", "TILE"]).default("FILL"), imageTransform: imageTransform.optional(), cornerRadius: z.number().finite().min(0).max(10_000).optional(), opacity: opacity.optional(),
   },
 }, async (input) => {
   try { return output(await sendCommand("placeLocalImage", await localImageInput(input), 120_000)); } catch (error) { return failure(error); }
@@ -2455,7 +2469,7 @@ server.registerTool("figma_duplicate_node", {
     name: z.string().trim().min(1).max(200).optional(),
     offsetX: z.number().finite().min(-100_000).max(100_000).default(16),
     offsetY: z.number().finite().min(-100_000).max(100_000).default(16),
-    parentId: nodeId.optional().describe("Optional current-page parent for the copy."),
+    index: layerIndex, parentId: nodeId.optional().describe("Optional current-page parent for the copy."),
     x: z.number().finite().min(-100_000).max(100_000).optional().describe("Absolute x in the resulting parent."),
     y: z.number().finite().min(-100_000).max(100_000).optional().describe("Absolute y in the resulting parent."),
   },
@@ -2476,7 +2490,7 @@ const createFrameSchema = z.object({
     width: z.number().finite().min(1).max(10_000).default(320),
     height: z.number().finite().min(1).max(10_000).default(180),
     ...position,
-    parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
+    index: layerIndex, parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
     layout: z.enum(["none", "horizontal", "vertical"]).default("none"),
     itemSpacing: z.number().finite().min(0).max(1_000).default(0),
     padding: z.number().finite().min(0).max(1_000).default(0),
@@ -2520,7 +2534,7 @@ server.registerTool("figma_create_text", {
     fontSize: z.number().finite().min(1).max(1_000).default(16),
     textCase: textCase.default("original").describe("Figma typographic case. Keep the text value in natural case and use this for uppercase, lowercase, title case, or small caps."),
     ...position,
-    parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
+    index: layerIndex, parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
     width: z.number().finite().min(1).max(10_000).optional().describe("Sets a fixed text width and wraps content to height."),
     textAlign: z.enum(["left", "center", "right"]).optional(),
     lineHeight: z.number().finite().min(1).max(2_000).optional(),
@@ -2540,7 +2554,7 @@ const shapeSchema = {
   width: z.number().finite().min(1).max(10_000),
   height: z.number().finite().min(1).max(10_000),
   ...position,
-  parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
+  index: layerIndex, parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
   ...visualStyle,
 };
 
@@ -2572,7 +2586,7 @@ server.registerTool("figma_import_svg", {
       .optional(),
     path: z.string().trim().min(1).max(1_000).optional().describe("Absolute path to an .svg file, as an alternative to inline svg."),
     ...position,
-    parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
+    index: layerIndex, parentId: nodeId.optional().describe("Optional frame, group, component, or section on the current page. Omit to create on the page."),
     width: z.number().finite().min(1).max(10_000).optional().describe("Target width. If only one of width and height is given, the other follows the SVG's proportions."),
     height: z.number().finite().min(1).max(10_000).optional(),
     opacity: opacity.optional(),
@@ -3168,7 +3182,7 @@ const batchNodeRef = z.strictObject({ from: batchStepId, index: z.number().int()
 const batchNode = z.union([nodeId, batchNodeRef]);
 const batchParallelFields = ["names", "descriptions", "descriptionMarkdowns"];
 const batchVariants = combineVariantsSchema.shape;
-const batchFrame = createFrameSchema.shape;
+const { index: _standaloneIndex, ...batchFrame } = createFrameSchema.shape;
 const batchInstance = createInstanceSchema.shape;
 const batchLayout = setLayoutSchema.shape;
 const { path: svgPath, parentId: _svgParent, ...svgPlacement } = svgFileFields;
