@@ -22,7 +22,7 @@ const operationHardTimeoutMs = 30 * 60_000;
 const bridgeVersion = "1.1.6";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
-const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1"];
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -681,6 +681,10 @@ function featureCapabilities(name, input) {
   if (name === "queryPageNodes" && (input?.fields !== undefined || input?.detail !== undefined || input?.countOnly !== undefined)) required.push("compact-nodes-v1");
   if (["createComponents", "setInstanceProperties"].includes(name) && input?.detail !== undefined) required.push("compact-writes-v1");
   if (name === "readComponentProperties") required.push("read-properties-v1");
+  if (name === "previewStructure" || input?.acceptLossRisk !== undefined ||
+      (name === "runBatch" && Array.isArray(input?.steps) && input.steps.some((step) => step?.input?.acceptLossRisk !== undefined))) {
+    required.push("structure-warnings-v1");
+  }
   if (name === "runBatch" && Array.isArray(input?.steps)) {
     const indexed = input.steps.some((step) => step?.input?.index !== undefined);
     if (input.requireExtendedActions || indexed || input.steps.some((step) =>
@@ -2227,7 +2231,9 @@ server.registerTool("figma_set_selection", {
   try { return output(await sendCommand("setSelection", input)); } catch (error) { return failure(error); }
 });
 
+const acceptLossRisk = z.literal(true).optional().describe("Proceed only after inspecting figma_preview_structure and accepting the possible loss of instance text or overrides.");
 const moveFields = {
+    acceptLossRisk,
     nodeId,
     index: layerIndex, parentId: nodeId.optional().describe("Optional new current-page parent ID."),
     x: z.number().finite().min(-100_000).max(100_000).optional(),
@@ -2239,7 +2245,7 @@ const hasMovement = (input) => input.parentId || input.index !== undefined || in
 
 server.registerTool("figma_move_resize_reparent", {
   title: "Move, resize, or reparent a Figma node",
-  description: "Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
+  description: "Before moving out of a main component, check figma_preview_structure for possible override loss. Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
   inputSchema: z.object(moveFields).refine(hasMovement, "Provide at least one mutation."),
 }, async (input) => {
   try { return output(await sendCommand("moveResizeReparent", input)); } catch (error) { return failure(error); }
@@ -2500,7 +2506,7 @@ const duplicateFields = {
 
 server.registerTool("figma_duplicate_node", {
   title: "Duplicate a Figma node",
-  description: "Duplicate an existing node or frame. By default the copy stays in its current parent, offset by offsetX/offsetY. Give parentId to place the copy in another frame, group, component or section, and x/y to position it there (coordinates relative to that parent; the offset is then not applied). The returned node ID identifies the duplicate.",
+  description: "Duplicate an existing node or frame. Inside a variant set, preview property links via figma_preview_structure before copying. By default the copy stays in its current parent, offset by offsetX/offsetY. Give parentId to place the copy in another frame, group, component or section, and x/y to position it there (coordinates relative to that parent; the offset is then not applied). The returned node ID identifies the duplicate.",
   inputSchema: duplicateFields,
 }, async (input) => {
   try { return output(await sendCommand("duplicateNode", input)); } catch (error) { return failure(error); }
@@ -3141,7 +3147,23 @@ server.registerTool("figma_get_component_keys", {
   try { return output(await sendCommand("getComponentKeys", input, 60_000)); } catch (error) { return failure(error); }
 });
 
+server.registerTool("figma_preview_structure", {
+  title: "Preview component and instance risks",
+  description: "Read only. For combineAsVariants supply componentIds. For moveResizeReparent supply nodeId and destination parentId. For duplicateNode supply nodeId and optional parentId. Reports possibly affected instances or exact variant link keys, with coverage limits. Requires structure-warnings-v1.",
+  annotations: { readOnlyHint: true },
+  inputSchema: z.strictObject({
+    action: z.enum(["combineAsVariants", "moveResizeReparent", "duplicateNode"]),
+    componentIds: z.array(nodeId).min(1).max(200).optional(),
+    nodeId: nodeId.optional(), parentId: nodeId.optional(),
+  }).refine((a) => a.action === "combineAsVariants"
+    ? a.componentIds && !a.nodeId && !a.parentId && new Set(a.componentIds).size === a.componentIds.length
+    : a.nodeId && !a.componentIds && (a.parentId || a.action === "duplicateNode"), "Provide just the targets for this action."),
+}, async (input) => {
+  try { return boundedReadOutput(await sendCommand("previewStructure", input)); } catch (error) { return failure(error); }
+});
+
 const combineVariantsSchema = z.object({
+    acceptLossRisk,
     componentIds: z.array(nodeId).min(1).max(200),
     name: z.string().trim().min(1).max(300),
     layout: z.strictObject({
@@ -3154,7 +3176,7 @@ const combineVariantsSchema = z.object({
 
 server.registerTool("figma_combine_as_variants", {
   title: "Combine components into a variant set",
-  description: "Combine standalone components into a component set. Each component name must already be in \"Property=Value, Property=Value\" form with the same property names across all components and no duplicate combinations; this is validated first and the parsed properties are returned. Optionally arrange the variants in a grid with padding and a white fill so the set reads as a labelled grid.",
+  description: "Preview via figma_preview_structure first. Combining can reset non-overridden instance text. Combine standalone components into a component set. Each component name must already be in \"Property=Value, Property=Value\" form with the same property names across all components and no duplicate combinations; this is validated first and the parsed properties are returned. Optionally arrange the variants in a grid with padding and a white fill so the set reads as a labelled grid.",
   inputSchema: combineVariantsSchema,
 }, async (input) => {
   try { return output(await sendCommand("combineAsVariants", input)); } catch (error) { return failure(error); }
@@ -3531,7 +3553,7 @@ function requireBatchResult(input, result) {
 // Only compact a fully validated success. Never discard recovery information.
 function batchOutput(input, result) {
   if (!result.ok) return { ...output(result), isError: true };
-  if (!input.detail || result.undoWarning) return output(result);
+  if (!input.detail || result.undoWarning || result.completed.some((step) => step.warning)) return output(result);
   const completed = result.completed.map(({ id, action, createdNodeIds, mutatedNodeIds, verifiedCount }) => ({
     id, action, created: createdNodeIds.length, mutated: mutatedNodeIds.length, verifiedCount,
     ...(input.includeIds?.includes(id) ? { createdNodeIds, mutatedNodeIds } : {}),

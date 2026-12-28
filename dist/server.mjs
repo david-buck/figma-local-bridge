@@ -31244,7 +31244,7 @@ var operationHardTimeoutMs = 30 * 6e4;
 var bridgeVersion = "1.1.6";
 var trackedCompositionCapability = "tracked-composition-v1";
 var compositionImageCapability = "composition-image-audit-v2";
-var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1"];
+var sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1"];
 var exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join2(homedir(), "Pictures", "Figma MCP Exports");
 var preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join2(homedir(), ".figma-local-bridge");
 var preferencesPath = join2(preferencesDirectory, "preferences.json");
@@ -31856,6 +31856,9 @@ function featureCapabilities(name, input) {
   if (name === "queryPageNodes" && (input?.fields !== void 0 || input?.detail !== void 0 || input?.countOnly !== void 0)) required2.push("compact-nodes-v1");
   if (["createComponents", "setInstanceProperties"].includes(name) && input?.detail !== void 0) required2.push("compact-writes-v1");
   if (name === "readComponentProperties") required2.push("read-properties-v1");
+  if (name === "previewStructure" || input?.acceptLossRisk !== void 0 || name === "runBatch" && Array.isArray(input?.steps) && input.steps.some((step) => step?.input?.acceptLossRisk !== void 0)) {
+    required2.push("structure-warnings-v1");
+  }
   if (name === "runBatch" && Array.isArray(input?.steps)) {
     const indexed = input.steps.some((step) => step?.input?.index !== void 0);
     if (input.requireExtendedActions || indexed || input.steps.some((step) => ["duplicateNode", "moveResizeReparent", "bindVariables"].includes(step?.action))) required2.push("ordered-batch-edits-v1");
@@ -33408,7 +33411,9 @@ server.registerTool("figma_set_selection", {
     return failure(error51);
   }
 });
+var acceptLossRisk = external_exports.literal(true).optional().describe("Proceed only after inspecting figma_preview_structure and accepting the possible loss of instance text or overrides.");
 var moveFields = {
+  acceptLossRisk,
   nodeId,
   index: layerIndex,
   parentId: nodeId.optional().describe("Optional new current-page parent ID."),
@@ -33420,7 +33425,7 @@ var moveFields = {
 var hasMovement = (input) => input.parentId || input.index !== void 0 || input.x !== void 0 || input.y !== void 0 || input.width !== void 0 || input.height !== void 0;
 server.registerTool("figma_move_resize_reparent", {
   title: "Move, resize, or reparent a Figma node",
-  description: "Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
+  description: "Before moving out of a main component, check figma_preview_structure for possible override loss. Update an existing current-page node's x/y position, dimensions, and/or parent. Coordinates are relative to the resulting parent. If a CROP image fill is resized to a different aspect ratio, it switches to centered FILL so the image stays undistorted; the result reports this adjustment. Reparenting can be rejected by Figma for protected structures such as instance children.",
   inputSchema: external_exports.object(moveFields).refine(hasMovement, "Provide at least one mutation.")
 }, async (input) => {
   try {
@@ -33737,7 +33742,7 @@ var duplicateFields = {
 };
 server.registerTool("figma_duplicate_node", {
   title: "Duplicate a Figma node",
-  description: "Duplicate an existing node or frame. By default the copy stays in its current parent, offset by offsetX/offsetY. Give parentId to place the copy in another frame, group, component or section, and x/y to position it there (coordinates relative to that parent; the offset is then not applied). The returned node ID identifies the duplicate.",
+  description: "Duplicate an existing node or frame. Inside a variant set, preview property links via figma_preview_structure before copying. By default the copy stays in its current parent, offset by offsetX/offsetY. Give parentId to place the copy in another frame, group, component or section, and x/y to position it there (coordinates relative to that parent; the offset is then not applied). The returned node ID identifies the duplicate.",
   inputSchema: duplicateFields
 }, async (input) => {
   try {
@@ -34482,7 +34487,25 @@ server.registerTool("figma_get_component_keys", {
     return failure(error51);
   }
 });
+server.registerTool("figma_preview_structure", {
+  title: "Preview component and instance risks",
+  description: "Read only. For combineAsVariants supply componentIds. For moveResizeReparent supply nodeId and destination parentId. For duplicateNode supply nodeId and optional parentId. Reports possibly affected instances or exact variant link keys, with coverage limits. Requires structure-warnings-v1.",
+  annotations: { readOnlyHint: true },
+  inputSchema: external_exports.strictObject({
+    action: external_exports.enum(["combineAsVariants", "moveResizeReparent", "duplicateNode"]),
+    componentIds: external_exports.array(nodeId).min(1).max(200).optional(),
+    nodeId: nodeId.optional(),
+    parentId: nodeId.optional()
+  }).refine((a) => a.action === "combineAsVariants" ? a.componentIds && !a.nodeId && !a.parentId && new Set(a.componentIds).size === a.componentIds.length : a.nodeId && !a.componentIds && (a.parentId || a.action === "duplicateNode"), "Provide just the targets for this action.")
+}, async (input) => {
+  try {
+    return boundedReadOutput(await sendCommand("previewStructure", input));
+  } catch (error51) {
+    return failure(error51);
+  }
+});
 var combineVariantsSchema = external_exports.object({
+  acceptLossRisk,
   componentIds: external_exports.array(nodeId).min(1).max(200),
   name: external_exports.string().trim().min(1).max(300),
   layout: external_exports.strictObject({
@@ -34494,7 +34517,7 @@ var combineVariantsSchema = external_exports.object({
 });
 server.registerTool("figma_combine_as_variants", {
   title: "Combine components into a variant set",
-  description: 'Combine standalone components into a component set. Each component name must already be in "Property=Value, Property=Value" form with the same property names across all components and no duplicate combinations; this is validated first and the parsed properties are returned. Optionally arrange the variants in a grid with padding and a white fill so the set reads as a labelled grid.',
+  description: 'Preview via figma_preview_structure first. Combining can reset non-overridden instance text. Combine standalone components into a component set. Each component name must already be in "Property=Value, Property=Value" form with the same property names across all components and no duplicate combinations; this is validated first and the parsed properties are returned. Optionally arrange the variants in a grid with padding and a white fill so the set reads as a labelled grid.',
   inputSchema: combineVariantsSchema
 }, async (input) => {
   try {
@@ -34896,7 +34919,7 @@ function requireBatchResult(input, result) {
 }
 function batchOutput(input, result) {
   if (!result.ok) return { ...output(result), isError: true };
-  if (!input.detail || result.undoWarning) return output(result);
+  if (!input.detail || result.undoWarning || result.completed.some((step) => step.warning)) return output(result);
   const completed = result.completed.map(({ id, action, createdNodeIds, mutatedNodeIds, verifiedCount }) => ({
     id,
     action,

@@ -52,7 +52,7 @@ const readCommands = new Set([
   "getSelection", "listPages", "navigateToPage", "queryPageNodes", "inspectCanvasLayout", "listArtboards",
   "readFrameContent", "readCopy", "readSpreadContent", "prepareReviewData", "auditTextOverflow",
   "exportFramePng", "screenshot", "setSelection", "readText", "listPageTokens", "listDesignSystemAssets",
-  "listFonts", "getComponentKeys", "readComponentProperties",
+  "listFonts", "getComponentKeys", "readComponentProperties", "previewStructure",
 ]);
 
 function activityForCommand(name) {
@@ -168,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -3139,7 +3139,123 @@ function parseVariantName(name) {
   return properties.size ? properties : null;
 }
 
-async function combineAsVariants(input) {
+// Only native per-main lookups. A reported placement is a candidate, never
+// proof that it has a particular override or will lose it.
+async function instanceRisk(components, risk) {
+  const sample = [];
+  let observedInstanceCount = 0, checkedComponents = 0;
+  for (const component of components.slice(0, 12)) {
+    try {
+      const instances = await component.getInstancesAsync();
+      if (!Array.isArray(instances)) continue;
+      observedInstanceCount += instances.length;
+      for (const instance of instances.slice(0, 12 - sample.length)) {
+        sample.push({ componentId: component.id, instanceId: instance.id });
+      }
+      checkedComponents++;
+    } catch (_) { /* Inaccessible or unsupported lookups are incomplete. */ }
+  }
+  const incomplete = checkedComponents !== components.length;
+  if (!incomplete && !observedInstanceCount) return null;
+  return { risk, checkedComponents, requestedComponents: components.length, incomplete,
+    observedInstanceCount, sample, samplePartial: incomplete || sample.length < observedInstanceCount };
+}
+
+function requireRiskAcceptance(warning, input) {
+  if (!warning || input.acceptLossRisk === true) return;
+  const error = new Error("Stopped before this edit. Inspect possibly affected placements with figma_preview_structure. Only proceed with acceptLossRisk:true if intended. " + JSON.stringify(warning));
+  error.beforeWrite = true;
+  error.warning = warning;
+  throw error;
+}
+
+function containingMain(node) {
+  for (let current = node; current; current = current.parent) {
+    if (current.type === "COMPONENT") return current;
+  }
+  return null;
+}
+
+function leavingMain(node, parentId) {
+  if (!parentId) return null;
+  const source = containingMain(node.parent);
+  const destination = parentId === figma.currentPage.id ? figma.currentPage : pageNode(parentId);
+  return source && containingMain(destination)?.id !== source.id ? source : null;
+}
+
+const moveRisk = "Moving out of a main can discard placed overrides.";
+const combineRisk = "Combining variants can reset non-overridden text in placed instances.";
+
+// Only follow the source variant's own subtree. Match corresponding children
+// by path, type and name and never rewrite a nested instance's internals.
+function variantLinks(node, parentId) {
+  if (node.type !== "COMPONENT" || node.parent?.type !== "COMPONENT_SET" || (parentId && parentId !== node.parent.id)) return [];
+  const links = [];
+  let remaining = 500;
+  function visit(parent, path) {
+    if (path.length > 40) throw new Error("Variant tree too deep to verify property links. No copy made.");
+    const children = parent.children ?? [];
+    if (children.length > remaining) throw new Error("Variant exceeds 500 layers. Cannot verify property links. No copy made.");
+    remaining -= children.length;
+    for (const [index, child] of children.entries()) {
+      const refs = Object.entries(child.componentPropertyReferences ?? {}).filter(([, key]) => key != null);
+      const next = [...path, index];
+      if (refs.length) {
+        if (links.length >= 100 || refs.some(([, key]) => !designId(key, 300))) throw new Error("Cannot safely verify all variant property links. No copy made.");
+        links.push({ path: next, name: child.name, type: child.type, refs });
+      }
+      if (child.type !== "INSTANCE") visit(child, next);
+    }
+  }
+  visit(node, []);
+  return links;
+}
+
+function restoreVariantLinks(duplicate, links) {
+  const failed = new Set();
+  for (const { path, name, type, refs } of links) {
+    let target;
+    try {
+      target = path.reduce((node, index) => node.children[index], duplicate);
+      if (target?.type !== type || target.name !== name) target = null;
+      if (target && refs.some(([field, key]) => target.componentPropertyReferences?.[field] !== key)) {
+        target.componentPropertyReferences = { ...target.componentPropertyReferences, ...Object.fromEntries(refs) };
+      }
+    } catch (_) { /* Verify the actual keys, even after a rejected setter. */ }
+    for (const [field, key] of refs) {
+      try { if (target?.componentPropertyReferences?.[field] === key) continue; } catch (_) {}
+      failed.add(key);
+    }
+  }
+  if (failed.size) throw new Error("Copy could not retain variant property links: " + [...failed].join(", ") + ".");
+}
+
+async function previewStructure(input) {
+  const pageId = figma.currentPage.id;
+  let warning = null;
+  let propertyKeys;
+  if (input.action === "combineAsVariants") {
+    if (!Array.isArray(input.componentIds) || !input.componentIds.length || input.componentIds.length > 200) throw new Error("Provide 1 to 200 main component IDs.");
+    const components = await Promise.all(input.componentIds.map((id) => figma.getNodeByIdAsync(id)));
+    components.forEach((node, i) => checkDesignNode(node, input.componentIds[i], pageId));
+    if (components.some((node) => node.type !== "COMPONENT" || node.remote || node.parent?.type === "COMPONENT_SET")) throw new Error("Use standalone local components.");
+    warning = await instanceRisk(components, combineRisk);
+  } else if (input.action === "moveResizeReparent" || input.action === "duplicateNode") {
+    const node = await figma.getNodeByIdAsync(input.nodeId);
+    checkDesignNode(node, input.nodeId, pageId);
+    planPlacement(input, { source: node, copy: input.action === "duplicateNode" });
+    if (input.action === "duplicateNode") {
+      propertyKeys = [...new Set(variantLinks(node, input.parentId).flatMap(({ refs }) => refs.map(([, key]) => key)))];
+    } else {
+      const main = leavingMain(node, input.parentId);
+      if (main) warning = await instanceRisk([main], moveRisk);
+    }
+  } else throw new Error("Unsupported structural preview.");
+  if (figma.currentPage.id !== pageId) throw new Error("Page changed during preview.");
+  return boundedRead({ pageId, action: input.action, warning, propertyKeys });
+}
+
+async function combineAsVariants(input, checkContext) {
   const fail = (message) => { throw new Error(`No variant set was created: ${message}`); };
   const name = input.name.trim();
   if (!name) fail("the set name is blank.");
@@ -3152,6 +3268,7 @@ async function combineAsVariants(input) {
     try { node = sceneNode(componentId); }
     catch (error) { fail(`component ${componentId} was not found on the current page (${errorMessage(error)})`); }
     if (node.type !== "COMPONENT") fail(`${node.name} (${componentId}) is ${node.type}, not a standalone COMPONENT.`);
+    if (node.remote) fail("A library source cannot be combined.");
     if (node.parent?.type === "COMPONENT_SET") fail(`${node.name} (${componentId}) is already a variant of a component set.`);
     return node;
   });
@@ -3174,6 +3291,12 @@ async function combineAsVariants(input) {
   if (components.some((component) => component.parent?.id !== parent.id)) fail("variants must share one parent. Explicitly place them together first.");
   if (input.layout && (!Number.isInteger(input.layout.columns) || input.layout.columns < 1)) fail("layout.columns must be a whole number of 1 or more.");
 
+  const before = components.map((node) => node.name);
+  const warning = await instanceRisk(components, combineRisk);
+  requireRiskAcceptance(warning, input);
+  if (checkContext) await checkContext();
+  if (components.some((node, index) => node.removed || node.remote || !belongsToCurrentPage(node) ||
+      node.parent !== parent || node.name !== before[index])) fail("A component changed during instance lookup.");
   let set;
   try {
     set = figma.combineAsVariants(components, parent);
@@ -3212,6 +3335,7 @@ async function combineAsVariants(input) {
     const propertyValues = {};
     for (const key of propertyKeys) propertyValues[key] = [...new Set(parsed.map(({ properties }) => properties.get(key)))];
     return {
+      ...(warning ? { warning } : {}),
       createdNodeIds: [set.id],
       mutatedNodeIds: [set.id, ...input.componentIds],
       componentSet: serializeNode(set),
@@ -4133,6 +4257,7 @@ async function runBatch({ pageId, steps, extendedSources }, verifyOwner = async 
         }
         resultsByStep.set(step.id, createdNodeIds);
         completed.push({ id: step.id, action: step.action, createdNodeIds, mutatedNodeIds: nodeIds(result?.mutatedNodeIds),
+          ...(result.warning ? { warning: result.warning } : {}),
           ...(step.action === "setConstraints" ? { nodeId: result.nodeId, previous: result.previous, value: result.value } : {}),
           ...(result.verifiedCount !== undefined ? { verifiedCount: result.verifiedCount } : {}) });
       } catch (error) {
@@ -4140,10 +4265,11 @@ async function runBatch({ pageId, steps, extendedSources }, verifyOwner = async 
           ok: false, pageId, completed,
           failed: {
             id: step.id, action: step.action, error: errorMessage(error),
-            mayHaveChangedCanvas: step.action === "setConstraints" ? Boolean(error?.uncertainNodeIds?.length) : attempted,
+            ...(error.warning ? { warning: error.warning } : {}),
+            mayHaveChangedCanvas: step.action === "setConstraints" ? Boolean(error?.uncertainNodeIds?.length) : attempted && !error.beforeWrite,
             createdNodeIds: nodeIds(error?.createdNodeIds), mutatedNodeIds: nodeIds(error?.mutatedNodeIds),
             uncertainNodeIds: nodeIds(error?.uncertainNodeIds ??
-              (attempted && step.action === "moveResizeReparent" ? [input.nodeId] : [])),
+              (attempted && !error.beforeWrite && step.action === "moveResizeReparent" ? [input.nodeId] : [])),
           },
           unattempted: steps.slice(index + 1).map(({ id, action }) => ({ id, action })),
           recovery: "Completed edits remain. Read the target page and inspect the failed step before retrying.",
@@ -4290,7 +4416,19 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
 
   if (name === "moveResizeReparent") {
     const node = sceneNode(input.nodeId);
-    const place = input.parentId || input.index !== undefined ? planPlacement(input, { source: node }) : null;
+    let place = input.parentId || input.index !== undefined ? planPlacement(input, { source: node }) : null;
+    const main = leavingMain(node, input.parentId);
+    let warning;
+    if (main) {
+      const originalParent = node.parent;
+      warning = await instanceRisk([main], moveRisk);
+      requireRiskAcceptance(warning, input);
+      if (checkContext) await checkContext();
+      if (node.removed || !belongsToCurrentPage(node) || node.parent !== originalParent || leavingMain(node, input.parentId) !== main) {
+        throw new Error("Move target changed during instance lookup.");
+      }
+      place = planPlacement(input, { source: node });
+    }
     if (input.width !== undefined || input.height !== undefined) {
       if (!("resize" in node)) throw new Error("The target node cannot be resized.");
     }
@@ -4334,7 +4472,7 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
     if (input.x !== undefined) node.x = input.x;
     if (input.y !== undefined) node.y = input.y;
     focus(node);
-    return { mutatedNodeIds: [node.id], node: serializeNode(node), imageResizeAdjustments };
+    return { mutatedNodeIds: [node.id], node: serializeNode(node), imageResizeAdjustments, ...(warning ? { warning } : {}) };
   }
 
   if (name === "readText") {
@@ -4396,10 +4534,12 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
     const node = sceneNode(input.nodeId);
     if (!("clone" in node)) throw new Error("The target node cannot be duplicated.");
     const place = planPlacement(input, { source: node, copy: true });
+    const links = variantLinks(node, input.parentId);
     const duplicate = node.clone();
     try {
       duplicate.name = input.name ?? `${node.name} copy`;
-      if (input.parentId || input.index !== undefined) place(duplicate);
+      if (input.parentId || input.index !== undefined || links.length) place(duplicate);
+      restoreVariantLinks(duplicate, links);
       if (input.x !== undefined || input.y !== undefined || input.parentId) {
         // Placed in a chosen parent or at chosen coordinates: x/y are in the parent's space and the offset is not applied.
         if (input.x !== undefined) duplicate.x = input.x;
@@ -4568,7 +4708,8 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
   if (name === "createPaintStyles") return createPaintStyles(input);
   if (name === "applyStyles") return applyStyles(input);
   if (name === "createComponents") return createComponents(input);
-  if (name === "combineAsVariants") return combineAsVariants(input);
+  if (name === "previewStructure") return previewStructure(input);
+  if (name === "combineAsVariants") return combineAsVariants(input, checkContext);
   if (name === "componentProperties") return componentProperties(input);
   if (name === "createPage") return createPage(input);
   if (name === "setLayout") return setLayout(input);

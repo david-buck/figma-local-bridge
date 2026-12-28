@@ -885,3 +885,90 @@ test("new read and summary modes cannot be silently ignored by an old plugin", a
   assert.equal(h.events.length,0);
   assert.equal((await h.read([h.main.id]))[0].name,"Row");
 });
+
+const preview = "figma_preview_structure";
+test("component exit samples placements before writing and keeps warning IDs in a compact batch", async (t) => {
+  const h = await fixture(t, {proxy:true});
+  const page = h.figma.currentPage;
+  const layer = h.add("TEXT", h.main);
+  h.main.getInstancesAsync = async () => Array.from({length:50}, (_,i) => ({id:"4:"+i}));
+  const args = {nodeId:layer.id,parentId:page.id};
+  const action = "moveResizeReparent";
+  const check = await ok(h,preview,{...args,action});
+  assert.equal(check.warning.samplePartial,true);
+  assert.equal(check.warning.incomplete,false);
+  assert.equal(check.warning.observedInstanceCount,50);
+  assert.equal(check.warning.sample.length,12);
+  assert.equal(check.warning.sample[0].componentId,h.main.id);
+  await fails(h,move,args,/Stopped before.*overrides/);
+  assert.equal(layer.parent,h.main);
+  assert.equal(h.undo,0);
+  const steps = [{id:"move",action,input:args}];
+  const blocked = await h.call(batch,{...h.identity,steps});
+  assert.ok(blocked.isError);
+  const {failed} = JSON.parse(blocked.content[0].text);
+  assert.equal(failed.mayHaveChangedCanvas,false);
+  assert.deepEqual(failed.warning,check.warning);
+  assert.equal(h.undo,0);
+  steps[0].input = {...args,acceptLossRisk:true};
+  const result = await ok(h,batch,{...h.identity,steps,detail:"summary"});
+  assert.equal(layer.parent,page);
+  assert.deepEqual(result.completed[0].warning,check.warning);
+  assert.deepEqual(result.completed[0].mutatedNodeIds,[layer.id]);
+});
+
+test("combine stops before risking text, reports incomplete lookup and rechecks parents", async (t) => {
+  const h = await fixture(t);
+  h.main.name = "Kind=A";
+  h.icon.name = "Kind=B";
+  h.main.getInstancesAsync = async () => [h.instance,h.other];
+  h.icon.getInstancesAsync = async () => { throw Error("unavailable"); };
+  const args = {componentIds:[h.main.id,h.icon.id]};
+  const {warning} = await ok(h,preview,{action:"combineAsVariants",...args});
+  assert.match(warning.risk,/non-overridden text/);
+  assert.equal(warning.incomplete,true);
+  assert.deepEqual(warning.sample.map(s=>s.instanceId),[h.instance.id,h.other.id]);
+  let combined=0;
+  h.figma.combineAsVariants = () => {combined++;};
+  await fails(h,"figma_combine_as_variants",{...args,name:"Pair"},/incomplete/);
+  h.icon.getInstancesAsync = async () => { h.icon.name = "Kind=C"; return []; };
+  await fails(h,"figma_combine_as_variants",{...args,name:"Pair",acceptLossRisk:true},/changed during/);
+  assert.equal(combined,0);
+  assert.equal(h.undo,0);
+  assert.equal(h.scans,4); // Only the two writes resolve their pre-existing target lists by sceneNode.
+});
+
+test("variant duplication restores exact keys on corresponding layers and aborts on lost keys", async (t) => {
+  const h = await fixture(t);
+  const page = h.figma.currentPage;
+  const set = h.add("COMPONENT_SET",page,{appendChild:page.appendChild,insertChild:page.insertChild});
+  const source = h.add("COMPONENT",set);
+  const keys = {characters:"Label#1:2",visible:"Show#2:3"};
+  h.add("TEXT",source,{componentPropertyReferences:keys});
+  let refuse = false;
+  source.clone = () => {
+    const node = h.add("COMPONENT",set,{x:0,y:0,remove(){this.removed=true;set.children.splice(set.children.indexOf(this),1);}});
+    const copy=h.add("TEXT",node,{componentPropertyReferences:{}});
+    if (refuse) Object.defineProperty(copy,"componentPropertyReferences",{get(){return {visible:keys.visible};},set(){}});
+    return node;
+  };
+  const args={nodeId:source.id};
+  const pre=await ok(h,preview,{action:"duplicateNode",...args});
+  assert.deepEqual(pre.propertyKeys,Object.values(keys));
+  assert.equal(set.children.length,1);
+  await ok(h,duplicate,args);
+  assert.deepEqual({...set.children[1].children[0].componentPropertyReferences},keys);
+  refuse=true;
+  await fails(h,duplicate,args,/links: Label#1:2\.$/);
+  assert.equal(set.children.length,2);
+  assert.deepEqual(source.children[0].componentPropertyReferences,keys);
+});
+
+test("older plugin cannot ignore risk options or turn a preview into a write", async t=>{
+  const h=await fixture(t,{proxy:true,omit:["structure-warnings-v1"]});
+  const args={nodeId:h.instance.id,parentId:h.main.id};
+  await fails(h,preview,{action:"moveResizeReparent",...args},/structure-warnings-v1/);
+  await fails(h,move,{...args,acceptLossRisk:true},/structure-warnings-v1/);
+  await fails(h,batch,{...h.identity,steps:[{id:"move",action:"moveResizeReparent",input:{...args,acceptLossRisk:true}}]},/structure-warnings-v1/);
+  assert.equal(h.events.length,0);
+});

@@ -1290,6 +1290,7 @@ test("design edits reject an old owner before forwarding and identify the target
     await assert.rejects(proxy.sendCommand(name, { nodeIds: ["1:2"] }), /design-system-v2.*PID 101.*:3846.*version old.*proxy.*lsof.*no command was sent/i);
   }
   for (const [name, input, flag] of [["queryPageNodes", { fields: ["id"] }, "compact-nodes-v1"],
+    ["previewStructure", { nodeId: "1:2" }, "structure-warnings-v1"],
     ["readComponentProperties", { nodeId: "1:2" }, "read-properties-v1"], ["createComponents", { detail: "summary" }, "compact-writes-v1"]]) {
     await assert.rejects(proxy.sendCommand(name, input), new RegExp("Owner lacks " + flag));
   }

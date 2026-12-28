@@ -1493,7 +1493,7 @@ function componentFixture(figma) {
   const page = configurePage(figma, []);
   const nodes = { add(node) { node.parent = page; page.children.push(node); return node; } };
   figma.createComponentFromNode = (node) => {
-    const component = { ...node, type: "COMPONENT", id: `${node.id}-c`, name: node.name, description: "", descriptionMarkdown: "" };
+    const component = { ...node, type: "COMPONENT", getInstancesAsync: async () => [], id: `${node.id}-c`, name: node.name, description: "", descriptionMarkdown: "" };
     const index = page.children.indexOf(node);
     page.children.splice(index, 1, component);
     component.parent = page;
@@ -1633,7 +1633,7 @@ test("setDescription updates components, component sets, styles and variables, a
 });
 
 function variantComponent(id, name, width = 40, height = 20) {
-  return { id, name, type: "COMPONENT", width, height, x: 0, y: 0, children: [] };
+  return { id, name, type: "COMPONENT", getInstancesAsync: async () => [], width, height, x: 0, y: 0, children: [] };
 }
 
 function variantFixture(figma, components) {
