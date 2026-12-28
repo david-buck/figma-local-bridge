@@ -352,3 +352,13 @@ Check the resulting parent and geometry. [Figma insertion](https://developers.fi
 ### Scratch check for layer order
 
 In a disposable Design file with the intended development build, confirm one plugin and both capabilities. Make two frames with free positioning. In the first, overlap A, B and C back to front. Move A to index 2, then 0, then 1 without a parent argument. Expect B/C/A, A/B/C, B/A/C. Check the Layers panel in reverse and compare IDs, bounds and visible overlap. Copy A to index 0 and place a linked instance at the last index. Move B into the empty second frame at 0. Try 1 on B there with an x change, and try inserting inside an instance child. Confirm rejection with no x change or new layer. Repeat in auto layout and inspect reflow. Undo only the scratch changes.
+
+## Smaller reads and results
+
+With `compact-nodes-v1` on both sides, use `figma_query_page_nodes` with `detail:"summary"` for id, name, type, parentId, bounds and visible. An explicit `fields` array replaces that list. You can also ask for text, fills, strokes, boundVariableIds and mainComponentId. Each projected paint keeps its own `boundVariables` (including color alias IDs). Check gradient stops too. Mixed paints report "mixed". A node-wide list of IDs cannot establish which paint is bound.
+
+- For one known layer, use `{"nodeIds":["1:2"],"fields":["fills","boundVariableIds"]}` with the verified ID. Exact inspection keeps id, type, order and requested collection modes. Omit projection options for the original constraints, exposure, variant and interaction evidence.
+- For an inventory use `{"selector":"FRAME > TEXT","countOnly":true}`. This counts every flat match regardless of limit. Omit fields, detail, hierarchy and nodeIds. A normal flat count still describes the returned slice.
+- A flat scan stops at the requested result limit or rejects after 20,000 visits, depth 128 or 100,000 selector checks. Hierarchy limits roots separately and rejects above 2,000 returned nodes. Plugin and MCP reads reject above 1 MiB. Reduce fields, limit or maxDepth. Use exact IDs if a scan exceeds budget. A failed count is unknown.
+- With `read-properties-v1` use `figma_component_properties` with `nodeId` and `readOnly:true` alone. It reports the owner ID and actual definitions, including a variant's set, without selection, edits or undo.
+- With `compact-writes-v1` pass `detail:"summary"` to standalone `figma_set_instance_properties` or `figma_create_components`. Successful calls retain every updated or created ID in input order. Omit detail for per-item results. After failure, inspect requested IDs, any replacement IDs and uncertain targets before retrying.

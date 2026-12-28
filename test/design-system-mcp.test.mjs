@@ -785,3 +785,103 @@ test("older plugin refuses indexed tools before dispatch while unindexed calls s
   await ok(h, move, { nodeId: h.main.id, x: 8 });
   assert.equal(h.main.x, 8);
 });
+
+const definitions = "figma_component_properties";
+const convert = "figma_create_components";
+const editInstance = "figma_set_instance_properties";
+test("field reads expose every paint alias and exact ID evidence without a page scan", async (t) => {
+  const h = await fixture(t, { proxy: true });
+  const alias = (id) => ({ type: "VARIABLE_ALIAS", id });
+  const paint = (id) => ({ type: "SOLID", color: { r: 1, g: 0, b: 0 }, boundVariables: { color: alias(id) } });
+  const n = h.add("TEXT", undefined, { characters: "Title", fills: Array.from({length:6}, (_,i) => paint("a"+i)), strokes: [paint("b")],
+    boundVariables: { characters: alias("copy") }, explicitVariableModes: {}, resolvedVariableModes: { [collectionId]: dark } });
+  h.figma.variables = { getVariableCollectionByIdAsync: async (id) => ({ id, modes: [] }) };
+  const [r] = await h.read([n.id], { collectionId, fields: ["text","fills","strokes","boundVariableIds"] });
+  assert.equal(r.text, "Title");
+  assert.equal(r.fills[5].boundVariables.color.id, "a5");
+  assert.equal(r.strokes[0].boundVariables.color.id, "b");
+  assert.deepEqual(r.boundVariableIds, ["copy","a0","a1","a2","a3","a4","a5","b"]);
+  assert.equal(r.resolvedModeId, dark);
+  assert.equal(r.explicitModeId, null);
+  assert.equal(r.id, n.id);
+  assert.equal(r.type, "TEXT");
+  const [row] = await h.read([h.instance.id], {fields:["mainComponentId"]});
+  assert.equal(row.mainComponentId, h.main.id);
+  assert.equal(h.scans, 0);
+  Object.assign(h.instance, { exposedInstances: [], isExposedInstance: false });
+  assert.ok((await h.read([h.instance.id]))[0].propertyKeys.length);
+  for (const alter of [r => r.nodes.reverse(), r => delete r.nodes[0].type, r => delete r.nodes[0].bounds]) {
+    h.alterReply = alter;
+    await fails(h, query, {nodeIds:[n.id,h.main.id],detail:"summary"}, /inconsistent/);
+  }
+});
+
+test("bounded projection, count and hierarchy avoid unnecessary work on a large page", async (t) => {
+  const h = await fixture(t);
+  const frame = h.add("FRAME");
+  for (let i = 0; i < 2500; i++) h.add("RECTANGLE", frame);
+  const base = {selector:"FRAME > RECTANGLE",limit:500};
+  const full = await ok(h, query, base);
+  const slim = await ok(h, query, {...base, fields:["id"]});
+  assert.equal(slim.count, 500);
+  assert.ok(JSON.stringify(slim).length < JSON.stringify(full).length / 5);
+  assert.ok(full.nodes[0].style && full.nodes[0].path);
+  Object.defineProperty(frame.children[0], "fills", { get(){ throw Error("unrequested fills"); } });
+  assert.equal((await ok(h, query, {...base,detail:"summary"})).nodes[0].parentId, frame.id);
+  assert.deepEqual(await ok(h, query, {...base, countOnly:true}), {page:full.page,count:2500});
+  await fails(h, query, {includeHierarchy:true, fields:["id"]}, /traversal limit/);
+  const tree = await ok(h, query, {includeHierarchy:true, maxDepth:0, fields:["id"]});
+  assert.deepEqual(tree.nodes.at(-1), {id:frame.id});
+  const huge = h.add("TEXT", undefined, { characters:"界".repeat(350000) });
+  await fails(h, query, {fields:["text"],nodeIds:[huge.id]}, /1 MiB/);
+  frame.children = Array(20001).fill(frame.children[0]);
+  await fails(h, query, {countOnly:true}, /traversal limit/);
+  for (const invalid of [{fields:[]},{fields:["id","id"]},{fields:["__proto__"]},{countOnly:true,nodeIds:[huge.id]},{countOnly:true,fields:["id"]}]) {
+    await fails(h, query, invalid);
+  }
+});
+
+test("definition lookup is read-only and never creates an undo step or changes selection", async (t) => {
+  const h = await fixture(t);
+  const args = { nodeId:h.main.id, readOnly:true };
+  await fails(h, definitions, {...args, edit:[{propertyName:"Label",newName:"X"}]});
+  assert.equal(h.events.length, 0);
+  const r = await ok(h, definitions, args);
+  assert.deepEqual(r.componentPropertyDefinitions, h.main.componentPropertyDefinitions);
+  assert.equal(h.undo, 0);
+  assert.deepEqual(h.figma.currentPage.selection, []);
+  assert.equal(h.events[0].name, "readComponentProperties");
+});
+
+test("standalone summaries keep output IDs, undo warnings and partial conversion recovery", async (t) => {
+  const h = await fixture(t);
+  const items = [h.instance,h.other].map(n => ({nodeId:n.id,properties:{Label:"New"}}));
+  const full = await ok(h, editInstance, {items});
+  const short = await ok(h, editInstance, {items,detail:"summary"});
+  assert.deepEqual(short.mutatedNodeIds, full.mutatedNodeIds);
+  assert.equal(short.items, undefined);
+  assert.ok(full.items.length);
+  const frames = Array.from({length:3}, () => h.add("FRAME", undefined, {
+    remove() { this.removed = true; this.parent.children.splice(this.parent.children.indexOf(this), 1); },
+  }));
+  h.figma.commitUndo = () => { throw Error("Unavailable"); };
+  const out = await ok(h, convert, {nodeIds:[frames[0].id],detail:"summary"});
+  assert.equal(out.createdNodeIds.length, 1);
+  assert.ok(out.undoWarning);
+  assert.equal(out.components, undefined);
+  h.failConversion = 3;
+  const reply = await h.call(convert, {nodeIds:frames.slice(1).map(n=>n.id),detail:"summary"});
+  assert.ok(reply.isError);
+  for (const n of [frames[1],frames[2],h.figma.currentPage.children.at(-1)]) assert.ok(reply.content[0].text.includes(n.id));
+});
+
+test("new read and summary modes cannot be silently ignored by an old plugin", async (t) => {
+  const h = await fixture(t,{proxy:true,omit:["compact-nodes-v1","compact-writes-v1","read-properties-v1"]});
+  for (const [tool,args] of [[query,{countOnly:true}],[query,{nodeIds:[h.main.id],fields:["name"]}],
+    [definitions,{nodeId:h.main.id,readOnly:true}],[convert,{nodeIds:[h.icon.id],detail:"summary"}],
+    [editInstance,{items:[{nodeId:h.instance.id,properties:{Label:"X"}}],detail:"summary"}]]) {
+    await fails(h,tool,args,/lacks .*no command was sent/i);
+  }
+  assert.equal(h.events.length,0);
+  assert.equal((await h.read([h.main.id]))[0].name,"Row");
+});

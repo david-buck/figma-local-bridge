@@ -22,7 +22,7 @@ const operationHardTimeoutMs = 30 * 60_000;
 const bridgeVersion = "1.1.6";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
-const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "layer-index-v1"];
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -678,6 +678,9 @@ function featureCapabilities(name, input) {
       "createFrame", "createText", "createRectangle", "createEllipse", "importSvg", "placeLocalImage"].includes(name)) {
     required.push("layer-index-v1");
   }
+  if (name === "queryPageNodes" && (input?.fields !== undefined || input?.detail !== undefined || input?.countOnly !== undefined)) required.push("compact-nodes-v1");
+  if (["createComponents", "setInstanceProperties"].includes(name) && input?.detail !== undefined) required.push("compact-writes-v1");
+  if (name === "readComponentProperties") required.push("read-properties-v1");
   return required;
 }
 
@@ -747,7 +750,7 @@ function sendLocalCommand(name, input, timeoutMs = 30_000) {
     }
     const { contextId: _, ...canvasInput } = input;
     input = canvasInput;
-  } else if (designCapability(name, input)) {
+  } else if (designCapability(name, input) || (name === "queryPageNodes" && featureCapabilities(name, input).length)) {
     input = designInputSchemas[name].parse(input);
   }
   const id = randomUUID();
@@ -2023,7 +2026,11 @@ server.registerTool("figma_navigate_to_page", {
   try { return output(await sendCommand("navigateToPage", input)); } catch (error) { return failure(error); }
 });
 
+const queryFields = ["id", "name", "type", "parentId", "bounds", "visible", "text", "fills", "strokes", "boundVariableIds", "mainComponentId"];
 const queryPageNodesSchema = z.object({
+  fields: z.array(z.enum(queryFields)).min(1).max(queryFields.length).optional().describe("Only these fields. Exact IDs always retain id, type and requested mode evidence."),
+  detail: z.literal("summary").optional().describe("Return id, name, type, parentId, bounds and visible unless fields are supplied."),
+  countOnly: z.boolean().optional().describe("Count all flat matches without serializing nodes. Ignores limit. Fails if the scan exceeds its budget."),
   selector: z.string().trim().min(1).max(500).optional().describe("Optional simple selector, such as FRAME > TEXT[name*=Title]. Supports TYPE, *, [name=..], [name*=..], [name^=..], [name$=..], [type=..], [visible=..], space and > combinators."),
   query: z.string().trim().min(1).max(200).optional().describe("Optional case-insensitive name substring filter, applied after the selector when both are given."),
   nodeTypes: z.array(z.string().trim().min(1).max(60)).max(50).optional().describe("Optional node type filter, for example FRAME, TEXT, or RECTANGLE."),
@@ -2032,19 +2039,23 @@ const queryPageNodesSchema = z.object({
   maxDepth: z.number().int().min(0).max(20).default(4).describe("Maximum child depth when includeHierarchy is true."),
   nodeIds: z.array(nodeId).min(1).max(10).optional().describe("Read exact current-page IDs for constraints, layoutPositioning, variant siblings, hover/press reactions or instance exposure paths. Omit filters and hierarchy."),
   collectionId: tokenId.optional().describe("With nodeIds, also read explicit and resolved mode IDs for this collection."),
-}).refine(({ nodeIds, collectionId, selector, query, nodeTypes, includeHierarchy, limit }) =>
+}).refine((a) => !a.fields || a.fields.length === new Set(a.fields).size, "Request each field once.")
+  .refine((a) => !a.countOnly || !(a.fields || a.detail || a.nodeIds || a.includeHierarchy), "Use countOnly without fields, detail, nodeIds or hierarchy.")
+  .refine(({ nodeIds, collectionId, selector, query, nodeTypes, includeHierarchy, limit }) =>
   nodeIds ? !selector && !query && !nodeTypes && !includeHierarchy && nodeIds.length <= limit && new Set(nodeIds).size === nodeIds.length
     : collectionId === undefined, "Use unique nodeIds within the limit, without filters or hierarchy. A collectionId requires nodeIds.");
 
 server.registerTool("figma_query_page_nodes", {
   title: "Query Figma page nodes",
-  description: "Read page nodes by selector, query or nodeTypes, or use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (1–10) to inspect component set variants, hover/press reactions and conflicts, or follow exposedInstances on placed instances via mainComponentId, exposureOwner and propertyKeys. With constraints-v1 these exact reads include native constraints and layoutPositioning where supported. Add collectionId for explicit and resolved modes. Read before retrying a design edit.",
+  description: "With compact-nodes-v1 use fields, detail=summary or countOnly to limit output. Paint fields include bound aliases. Read page nodes by selector, query or nodeTypes, or use includeHierarchy for the top-level tree. With design-system-v2, pass only nodeIds (1–10) to inspect component set variants, hover/press reactions and conflicts, or follow exposedInstances on placed instances via mainComponentId, exposureOwner and propertyKeys. With constraints-v1 these exact reads include native constraints and layoutPositioning where supported. Add collectionId for explicit and resolved modes. Read before retrying a design edit.",
   annotations: { readOnlyHint: true },
   inputSchema: queryPageNodesSchema,
 }, async (input) => {
   try {
     const result = await sendCommand("queryPageNodes", input);
-    return output(input.nodeIds ? requireDesignNodes(input, result) : result);
+    const compact = input.fields || input.detail;
+    if (input.countOnly && (!Number.isSafeInteger(result?.count) || result.count < 0 || result.nodes !== undefined)) throw new Error("Invalid count response.");
+    return boundedReadOutput(input.nodeIds ? (compact ? requireProjectedNodes(input, result) : requireDesignNodes(input, result)) : result);
   } catch (error) { return failure(error); }
 });
 
@@ -2803,6 +2814,39 @@ const inspectedNodes = z.strictObject({
   ])).min(1).max(10),
 });
 
+function standaloneOutput(input, data) {
+  if (input.detail !== "summary" || data?.ok === false || data?.partial) return output(data);
+  const requested = input.nodeIds ?? input.items.map((item) => item.nodeId);
+  const returned = input.nodeIds ? data?.createdNodeIds : data?.mutatedNodeIds;
+  const count = input.nodeIds ? data?.createdCount : data?.updatedCount;
+  if (!Array.isArray(returned) || count !== requested.length || returned.length !== count || new Set(returned).size !== count ||
+      returned.some((id, i) => !nodeId.safeParse(id).success || (!input.nodeIds && requested[i] !== id))) {
+    return structuredFailure("INCOMPLETE_WRITE_RESULT", new Error("Incomplete result. Inspect the requested and returned IDs before retrying."), { requested, result: data });
+  }
+  return output(data);
+}
+
+function boundedReadOutput(data) {
+  const response = output(data);
+  if (Buffer.byteLength(response.content[0].text) > 1024 * 1024) throw new Error("Read exceeds 1 MiB. Narrow the query, fields, limit or maxDepth.");
+  return response;
+}
+
+function requireProjectedNodes(input, reply) {
+  const allowed = new Set(["id", "type", ...(input.fields ?? ["name", "parentId", "bounds", "visible"])]);
+  if (input.collectionId) for (const key of ["collectionId", "explicitModeId", "resolvedModeId"]) allowed.add(key);
+  const invalid = () => { throw new Error("Incomplete or inconsistent design-system inspection. Check exact IDs, fields and modes."); };
+  if (!namedNode.safeParse(reply?.page).success || !Array.isArray(reply.nodes) || reply.count !== input.nodeIds.length || reply.nodes.length !== reply.count) invalid();
+  for (const [i, node] of reply.nodes.entries()) {
+    if (!node || node.id !== input.nodeIds[i] || typeof node.type !== "string" || !node.type || node.type.length > 60 ||
+        Object.keys(node).length !== allowed.size || Object.keys(node).some((key) => !allowed.has(key))) invalid();
+    if (input.collectionId && (node.collectionId !== input.collectionId ||
+        !modeState.safeParse({ explicitModeId: node.explicitModeId, resolvedModeId: node.resolvedModeId }).success ||
+        (node.explicitModeId !== null && node.explicitModeId !== node.resolvedModeId))) invalid();
+  }
+  return reply;
+}
+
 function requireDesignNodes(input, reply) {
   const result = inspectedNodes.safeParse(reply).data;
   const invalid = () => { throw new Error("Incomplete or inconsistent design-system inspection. Confirm the page and node IDs, then check figma_bridge_status for a stale owner or plugin."); };
@@ -3004,6 +3048,7 @@ server.registerTool("figma_apply_styles", {
   try { return output(await sendCommand("applyStyles", input)); } catch (error) { return failure(error); }
 });
 
+const writeSummary = z.literal("summary").optional().describe("With compact-writes-v1 return counts and all IDs on success, omitting per-node detail.");
 const createComponentsSchema = z.object({
     nodeIds: z.array(nodeId).min(1).max(100),
     names: z.array(z.string().trim().min(1).max(300)).min(1).max(100).optional().describe("Optional new names, one per node ID, in the same order. Slashes are kept, so \"flags/NZ\" is grouped under \"flags\" in Figma."),
@@ -3014,12 +3059,12 @@ const createComponentsSchema = z.object({
 server.registerTool("figma_create_components", {
   title: "Convert Figma frames into components",
   description: "Convert up to 100 current-page frames or groups in place, including imported SVGs. Checks all targets and ancestry first. Conversion can replace IDs. Each component pairs sourceNodeId with its resulting id. Use createdNodeIds in input order, or reference the createComponents step with from in a batch. Inspect reported IDs after a partial failure.",
-  inputSchema: createComponentsSchema,
+  inputSchema: createComponentsSchema.extend({ detail: writeSummary }),
 }, async (input) => {
   for (const field of ["names", "descriptions", "descriptionMarkdowns"]) {
     if (input[field] && input[field].length !== input.nodeIds.length) return failure(new Error(`${field} must have one entry per node ID.`));
   }
-  try { return output(await sendCommand("createComponents", input)); } catch (error) { return failure(error); }
+  try { return standaloneOutput(input, await sendCommand("createComponents", input)); } catch (error) { return failure(error); }
 });
 
 server.registerTool("figma_set_description", {
@@ -3040,13 +3085,14 @@ server.registerTool("figma_set_instance_properties", {
   title: "Set properties on component instances",
   description: "On existing instances, set variant properties and exposed TEXT, BOOLEAN and INSTANCE_SWAP properties with instance.setProperties, for up to 100 instances per call. Use it to override labels, toggles and swaps in composites (a button inside a dialog, a flag inside a row). Property names may be the exposed key (for example \"Label#1:0\") or the plain name. Every instance and value is checked first (property exists, value type, variant option, swap target is a component) and the batch attempts to restore earlier values if a write fails. Read the keys from figma_create_component_instance's componentProperties.",
   inputSchema: {
+    detail: writeSummary,
     items: z.array(z.object({
       nodeId,
       properties: z.record(z.string().trim().min(1).max(300), z.union([z.string().max(10_000), z.boolean()])).refine((value) => Object.keys(value).length > 0, "Provide at least one property."),
     })).min(1).max(100),
   },
 }, async (input) => {
-  try { return output(await sendCommand("setInstanceProperties", input)); } catch (error) { return failure(error); }
+  try { return standaloneOutput(input, await sendCommand("setInstanceProperties", input)); } catch (error) { return failure(error); }
 });
 
 server.registerTool("figma_unbind_variables", {
@@ -3106,10 +3152,11 @@ const componentPropertyAdd = z.object({
 });
 
 server.registerTool("figma_component_properties", {
-  title: "Add and link Figma component properties",
-  description: "Add TEXT, BOOLEAN or INSTANCE_SWAP properties on a component or component set and link them to characters, visible or mainComponent on its child layers. Use a layer inside a variant for a component set. Existing VARIANT properties support renaming only. Use figma_combine_as_variants to create variants. Returns Figma's actual property keys. Inspect affected layers after any failure.",
+  title: "Read, add or link Figma component properties",
+  description: "With read-properties-v1 pass readOnly=true and nodeId alone to read definitions. Add TEXT, BOOLEAN or INSTANCE_SWAP properties on a component or component set and link them to characters, visible or mainComponent on its child layers. Use a layer inside a variant for a component set. Existing VARIANT properties support renaming only. Use figma_combine_as_variants to create variants. Returns Figma's actual property keys. Inspect affected layers after any failure.",
   inputSchema: z.object({
     nodeId,
+    readOnly: z.boolean().optional(),
     add: z.array(componentPropertyAdd).max(50).default([]),
     edit: z.array(z.object({
       propertyName: z.string().trim().min(1).max(300).describe("Existing property name or full key."),
@@ -3122,9 +3169,13 @@ server.registerTool("figma_component_properties", {
       property: z.enum(["characters", "visible", "mainComponent"]),
       propertyName: z.string().trim().min(1).max(300).describe("Name of a property being added in this call, or an existing property name or key."),
     })).max(200).default([]),
-  }).refine((input) => input.add.length + input.edit.length + input.references.length > 0, "Provide add, edit or references."),
-}, async (input) => {
-  try { return output(await sendCommand("componentProperties", input)); } catch (error) { return failure(error); }
+  }).refine((input) => Boolean(input.add.length + input.edit.length + input.references.length) !== Boolean(input.readOnly),
+    "Provide add, edit or references, or use readOnly alone."),
+}, async ({ readOnly, ...input }) => {
+  try {
+    if (readOnly) return boundedReadOutput(await sendCommand("readComponentProperties", { nodeId: input.nodeId }));
+    return output(await sendCommand("componentProperties", input));
+  } catch (error) { return failure(error); }
 });
 
 server.registerTool("figma_create_page", {

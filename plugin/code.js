@@ -52,7 +52,7 @@ const readCommands = new Set([
   "getSelection", "listPages", "navigateToPage", "queryPageNodes", "inspectCanvasLayout", "listArtboards",
   "readFrameContent", "readCopy", "readSpreadContent", "prepareReviewData", "auditTextOverflow",
   "exportFramePng", "screenshot", "setSelection", "readText", "listPageTokens", "listDesignSystemAssets",
-  "listFonts", "getComponentKeys",
+  "listFonts", "getComponentKeys", "readComponentProperties",
 ]);
 
 function activityForCommand(name) {
@@ -168,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "layer-index-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -248,10 +248,10 @@ function commitCommandUndo(name, result) {
   try {
     figma.commitUndo();
   } catch (error) {
-    if (name !== "runBatch" && name !== "createComponents" && !designEdits.has(name)) throw error;
+    if (name !== "runBatch" && name !== "createComponents" && name !== "setInstanceProperties" && !designEdits.has(name)) throw error;
     // The native actions have already run. Preserve their IDs and original status.
     const message = errorMessage(error);
-    result.undoWarning = `Figma could not confirm the undo boundary: ${name === "runBatch" ? message : message.slice(0, 500)}. Inspect page ${result.pageId} before repeating any edits.`;
+    result.undoWarning = `Figma could not confirm the undo boundary: ${name === "runBatch" ? message : message.slice(0, 500)}. Inspect page ${result.pageId ?? figma.currentPage.id} before repeating any edits.`;
   }
 }
 
@@ -281,10 +281,16 @@ async function startBridge() {
           commitCommandUndo(message.command.name, result);
         } catch (error) {
           if (isReplacementError(error)) throw error;
+          const { name, input } = message.command;
+          const reportIds = input?.detail === "summary" && ["setInstanceProperties", "createComponents"].includes(name);
+          const recovery = reportIds ? {
+            requestedNodeIds: input.nodeIds ?? input.items.map((item) => item.nodeId),
+            createdNodeIds: error.createdNodeIds ?? [], uncertainNodeIds: error.uncertainNodeIds ?? [],
+          } : undefined;
           await bridgeRequest("/v1/result", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ sessionId, id: message.command.id, ok: false, error: errorMessage(error), info: bridgeContext() }),
+            body: JSON.stringify({ sessionId, id: message.command.id, ok: false, error: errorMessage(error) + (recovery ? " Recovery IDs: " + JSON.stringify(recovery) : ""), info: bridgeContext() }),
           });
           bridgeActivity(message.command, "finish", { startedAt, ok: false });
           continue;
@@ -405,44 +411,132 @@ function selectorMatchesNode(node, part) {
   });
 }
 
-function selectorMatches(node, parts, index = parts.length - 1) {
+function selectorMatches(node, parts, budget, index = parts.length - 1) {
+  if (--budget.tests < 0) throw new Error("Selector too complex. Narrow the filter or use exact nodeIds.");
   if (!selectorMatchesNode(node, parts[index])) return false;
   if (index === 0) return true;
   const combinator = parts[index].combinator;
   for (let ancestor = node.parent; ancestor && ancestor.type !== "PAGE" && ancestor.type !== "DOCUMENT"; ancestor = ancestor.parent) {
-    if (selectorMatches(ancestor, parts, index - 1)) return true;
+    if (selectorMatches(ancestor, parts, budget, index - 1)) return true;
     if (combinator === ">") return false;
   }
   return false;
 }
 
-function descendantsForQuery(input) {
-  let nodes;
-  if (input.selector) {
-    const parts = parseSelector(input.selector);
-    nodes = figma.currentPage.findAll((node) => selectorMatches(node, parts));
-    if (input.query) {
-      const query = input.query.toLowerCase();
-      nodes = nodes.filter((node) => node.name.toLowerCase().includes(query));
-    }
-    if (input.nodeTypes?.length) nodes = nodes.filter((node) => input.nodeTypes.includes(node.type));
-  } else {
-    nodes = figma.currentPage.findAll(() => true);
-    if (input.query) {
-      const query = input.query.toLowerCase();
-      nodes = nodes.filter((node) => node.name.toLowerCase().includes(query));
-    }
-    if (input.nodeTypes?.length) nodes = nodes.filter((node) => input.nodeTypes.includes(node.type));
+function utf8Length(text) {
+  let bytes = 0;
+  for (const character of text) {
+    const code = character.codePointAt(0);
+    bytes += code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4;
   }
-  return nodes.slice(0, input.limit);
+  return bytes;
 }
 
-function hierarchy(node, depth, maxDepth) {
-  const result = serializeNode(node);
-  if (depth < maxDepth && "children" in node) {
-    result.children = node.children.map((child) => hierarchy(child, depth + 1, maxDepth));
-  }
+function readBytes(result) {
+  const text = JSON.stringify(result);
+  if (text.length > 1048576) throw new Error("Read exceeds 1 MiB. Request fewer fields or nodes.");
+  const bytes = utf8Length(text);
+  if (bytes > 1048576) throw new Error("Read exceeds 1 MiB. Request fewer fields or nodes.");
+  return bytes;
+}
+
+function boundedRead(result) {
+  readBytes(result);
   return result;
+}
+
+function variableIds(node) {
+  const ids = new Set();
+  let remaining = 10000;
+  function collect(value) {
+    if (--remaining < 0) throw new Error("Too many variable bindings. Request fewer fields.");
+    if (!value || typeof value !== "object") return;
+    if (value.type === "VARIABLE_ALIAS") ids.add(value.id);
+    else for (const item of Object.values(value)) collect(item);
+  }
+  collect(node.boundVariables);
+  for (const paints of [node.fills, node.strokes]) {
+    if (!Array.isArray(paints)) continue;
+    for (const paint of paints) {
+      collect(paint.boundVariables);
+      collect(paint.gradientStops);
+    }
+  }
+  return [...ids];
+}
+
+function projectedPaints(paints) {
+  if (paints === figma.mixed) return "mixed";
+  if (!paints) return null;
+  if (paints.length > 256) throw new Error("Too many paints. Omit fills or strokes.");
+  return paints.map((paint) => ({
+    ...summarizePaint(paint), boundVariables: paint.boundVariables ?? {},
+    ...(paint.gradientStops ? { gradientStops: paint.gradientStops.map(({ position, color, boundVariables }) =>
+      ({ position, color, boundVariables: boundVariables ?? {} })) } : {}),
+  }));
+}
+
+async function projectNode(node, fields) {
+  const row = {};
+  for (const field of fields) {
+    switch (field) {
+      case "id": case "name": case "type": row[field] = node[field]; break;
+      case "parentId": row.parentId = node.parent?.id ?? null; break;
+      case "bounds": row.bounds = node.absoluteBoundingBox ?? null; break;
+      case "visible": row.visible = node.visible !== false; break;
+      case "text": row.text = node.type === "TEXT" ? node.characters : null; break;
+      case "fills": case "strokes": row[field] = projectedPaints(node[field]); break;
+      case "boundVariableIds": row.boundVariableIds = variableIds(node); break;
+      case "mainComponentId": row.mainComponentId = node.type === "INSTANCE" ? (await node.getMainComponentAsync())?.id ?? null : null; break;
+      default: throw new Error("Unknown node field.");
+    }
+  }
+  return row;
+}
+
+// Traverse lazily. findAll would allocate every match even for limit:1.
+// Bound visits, selector recursion, returned hierarchy size and encoded bytes.
+async function queryPageNodes(input) {
+  const fields = input.fields ?? (input.detail === "summary" ? ["id", "name", "type", "parentId", "bounds", "visible"] : null);
+  if (input.nodeIds !== undefined || input.collectionId !== undefined) return boundedRead(await inspectDesignNodes(input, fields));
+  const page = figma.currentPage;
+  const result = { page: { id: page.id, name: page.name } };
+  const parts = input.selector ? parseSelector(input.selector) : null;
+  const query = input.query?.toLowerCase();
+  const budget = { tests: 100000, bytes: 1048576 };
+  let visits = 0, count = 0;
+  const nodes = [];
+  async function visit(children, depth, output) {
+    for (const node of children) {
+      if (++visits > (input.includeHierarchy ? 2000 : 20000) || depth > 128) {
+        throw new Error("Query traversal limit reached. Reduce maxDepth or limit, or use exact nodeIds.");
+      }
+      const matches = input.includeHierarchy || ((!parts || selectorMatches(node, parts, budget)) &&
+        (!query || node.name.toLowerCase().includes(query)) && (!input.nodeTypes?.length || input.nodeTypes.includes(node.type)));
+      let row;
+      if (matches) {
+        count++;
+        if (!input.countOnly) {
+          row = fields ? await projectNode(node, fields) : serializeNode(node);
+          if (!fields && !input.includeHierarchy) row.path = nodePath(node);
+          budget.bytes -= readBytes(row);
+          if (budget.bytes < 0) throw new Error("Read exceeds 1 MiB. Reduce limit or fields.");
+          output.push(row);
+          if (!input.includeHierarchy && count >= input.limit) return true;
+        }
+      }
+      if ((!input.includeHierarchy || depth < input.maxDepth) && "children" in node) {
+        const target = input.includeHierarchy ? (row.children = []) : output;
+        if (await visit(node.children, depth + 1, target)) return true;
+      }
+    }
+    return false;
+  }
+  await visit(input.includeHierarchy ? page.children.slice(0, input.limit) : page.children, 0, nodes);
+  if (page.id !== figma.currentPage.id) throw new Error("Page changed during query.");
+  if (!input.includeHierarchy) result.count = count;
+  if (!input.countOnly) result.nodes = nodes;
+  return boundedRead(result);
 }
 
 async function loadCurrentTextFonts(node) {
@@ -2836,7 +2930,7 @@ function variantState(component) {
   return { componentSetId: component.parent.id, reactionCount: reactions.length, interactionCount, interactions };
 }
 
-async function inspectDesignNodes(input) {
+async function inspectDesignNodes(input, fields) {
   const { nodeIds, collectionId } = input;
   if (!Array.isArray(nodeIds) || !nodeIds.length || nodeIds.length > 10 || nodeIds.some((id) => !designId(id)) ||
       new Set(nodeIds).size !== nodeIds.length || input.query || input.selector || input.nodeTypes || input.includeHierarchy) {
@@ -2846,6 +2940,18 @@ async function inspectDesignNodes(input) {
   const pageId = page.id;
   if (collectionId !== undefined) await modeCollection(collectionId);
   const targets = await Promise.all(nodeIds.map((id) => figma.getNodeByIdAsync(id)));
+  if (fields) {
+    const exactFields = new Set(["id", "type", ...fields]);
+    const nodes = await Promise.all(targets.map((node, i) => {
+      checkDesignNode(node, nodeIds[i], pageId);
+      return projectNode(node, exactFields);
+    }));
+    for (const [i, node] of targets.entries()) {
+      checkDesignNode(node, nodeIds[i], pageId);
+      if (collectionId !== undefined) Object.assign(nodes[i], { collectionId }, modeState(node, collectionId));
+    }
+    return { page: { id: pageId, name: page.name.slice(0, 120) }, count: nodes.length, nodes };
+  }
   const mains = await Promise.all(targets.map((node, i) => {
     checkDesignNode(node, nodeIds[i], pageId);
     if (node.type === "INSTANCE") return node.getMainComponentAsync?.();
@@ -2944,6 +3050,9 @@ async function createComponents(input, imported) {
       return { createdNodeIds: components.map((node) => node.id), verifiedCount: components.length };
     }
     focus(components[0]);
+    if (input.detail === "summary") return {
+      pageId: figma.currentPage.id, createdCount: components.length, createdNodeIds: components.map((node) => node.id),
+    };
     return {
       pageId: figma.currentPage.id,
       createdNodeIds: components.map((component) => component.id),
@@ -3327,6 +3436,9 @@ async function setInstanceProperties(input, checkContext, checkPage) {
       throw failure;
     }
   }
+  if (input.detail === "summary") return {
+    pageId: figma.currentPage.id, updatedCount: plan.length, mutatedNodeIds: plan.map((entry) => entry.instance.id),
+  };
   return {
     mutatedNodeIds: plan.map((entry) => entry.instance.id),
     updatedCount: plan.length,
@@ -3974,20 +4086,16 @@ async function execute(name, input, reportProgress = async () => {}, checkContex
     return { page: { id: page.id, name: page.name } };
   }
 
-  if (name === "queryPageNodes") {
-    if (input.nodeIds !== undefined || input.collectionId !== undefined) return inspectDesignNodes(input);
-    const nodes = descendantsForQuery(input);
-    if (input.includeHierarchy) {
-      return {
-        page: { id: figma.currentPage.id, name: figma.currentPage.name },
-        nodes: figma.currentPage.children.slice(0, input.limit).map((node) => hierarchy(node, 0, input.maxDepth)),
-      };
-    }
-    return {
-      page: { id: figma.currentPage.id, name: figma.currentPage.name },
-      count: nodes.length,
-      nodes: nodes.map((node) => ({ ...serializeNode(node), path: nodePath(node) })),
-    };
+  if (name === "queryPageNodes") return queryPageNodes(input);
+
+  if (name === "readComponentProperties") {
+    requireDesignFields(input, ["nodeId"]);
+    const pageId = figma.currentPage.id;
+    const node = await figma.getNodeByIdAsync(input.nodeId);
+    checkDesignNode(node, input.nodeId, pageId);
+    if (!["COMPONENT", "COMPONENT_SET"].includes(node.type)) throw new Error("Supply a component or component set ID.");
+    const owner = propertyOwner(node);
+    return boundedRead({ pageId, nodeId: node.id, ownerId: owner.id, componentPropertyDefinitions: owner.componentPropertyDefinitions ?? {} });
   }
 
   if (name === "inspectCanvasLayout") return canvasLayout(input);

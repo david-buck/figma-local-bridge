@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Place, duplicate or reorder individual layers by final child index with `layer-index-v1`. See [supported tools and the Desktop check](docs/reference.md#layer-order).
+- Added bounded field projections, count-only queries, read-only component definitions and optional standalone write summaries. See [smaller reads and results](docs/reference.md#smaller-reads-and-results).
 
 ## 1.1.0 — 2026-12-19
 
