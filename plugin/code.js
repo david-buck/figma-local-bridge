@@ -168,7 +168,7 @@ async function bridgeRequest(path, options = {}) {
 function bridgeContext() {
   return {
     pluginVersion,
-    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1"],
+    capabilities: ["composition-image-audit-v1", "composition-image-audit-v2", "design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1", "reconnect-diagnostics-v1"],
     editorType: figma.editorType,
     pageId: figma.currentPage.id,
     pageName: figma.currentPage.name,
@@ -191,7 +191,7 @@ function pollQuery(sessionId) {
 }
 
 function isReplacementError(error) {
-  return error?.status === 409 && /replaced|newer figma plugin/i.test(errorMessage(error));
+  return error?.status === 409 && /session (?:was )?replaced|newer figma plugin connection/i.test(errorMessage(error));
 }
 
 async function postHeartbeat(sessionId) {
@@ -213,8 +213,8 @@ async function postOperationProgress(sessionId, command, progress) {
 async function executeWithHeartbeat(sessionId, command) {
   let heartbeatError = null;
   const heartbeat = () => postHeartbeat(sessionId).catch((error) => { heartbeatError = error; });
-  await heartbeat();
-  if (isReplacementError(heartbeatError)) throw heartbeatError;
+  // Require a positive session check before the first native action.
+  await postHeartbeat(sessionId);
   const timer = setInterval(heartbeat, 10_000);
   try {
     const reportProgress = async (progress) => {
@@ -259,21 +259,30 @@ async function startBridge() {
   const generation = ++bridgeGeneration;
   bridgeStatus("connecting");
   updatePanelContext();
+  let reconnect;
   while (generation === bridgeGeneration) {
+    let connectedSessionId, commandId, originalError;
+    let phase = "poll";
     try {
       const sessionId = `figma-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      await bridgeRequest("/v1/connect", {
+      const connected = await bridgeRequest("/v1/connect", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sessionId, clientId: bridgeClientId, info: bridgeContext() }),
+        body: JSON.stringify({ sessionId, clientId: bridgeClientId, info: bridgeContext(), reconnect }),
       });
+      if (connected?.capabilities?.includes("reconnect-diagnostics-v1")) connectedSessionId = sessionId;
+      reconnect = undefined;
       postPanelMessage({ type: "bridge-session", sessionId, clientId: bridgeClientId, bridgeUrl });
       bridgeStatus("connected");
       while (generation === bridgeGeneration) {
+        phase = "poll";
+        commandId = originalError = undefined;
         updatePanelContext();
         const message = await bridgeRequest(`/v1/poll${pollQuery(sessionId)}`);
         if (!message?.command || generation !== bridgeGeneration) continue;
         let result;
+        commandId = message.command.id;
+        phase = "command";
         const startedAt = Date.now();
         bridgeActivity(message.command, "start");
         try {
@@ -281,6 +290,8 @@ async function startBridge() {
           commitCommandUndo(message.command.name, result);
         } catch (error) {
           if (isReplacementError(error)) throw error;
+          originalError = errorMessage(error);
+          phase = "result";
           const { name, input } = message.command;
           const reportIds = input?.detail === "summary" && ["setInstanceProperties", "createComponents"].includes(name);
           const recovery = reportIds ? {
@@ -290,11 +301,13 @@ async function startBridge() {
           await bridgeRequest("/v1/result", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ sessionId, id: message.command.id, ok: false, error: errorMessage(error) + (recovery ? " Recovery IDs: " + JSON.stringify(recovery) : ""), info: bridgeContext() }),
+            body: JSON.stringify({ sessionId, id: message.command.id, ok: false, error: originalError + (recovery ? " Recovery IDs: " + JSON.stringify(recovery) : ""), info: bridgeContext() }),
           });
           bridgeActivity(message.command, "finish", { startedAt, ok: false });
           continue;
         }
+        phase = "result";
+        if (result?.ok === false) originalError = result.failed?.error ?? result.error;
         await bridgeRequest("/v1/result", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -307,6 +320,13 @@ async function startBridge() {
       if (isReplacementError(error)) {
         bridgeStatus("replaced");
         return;
+      }
+      if (connectedSessionId) {
+        reconnect = {
+          previousSessionId: connectedSessionId, phase, commandId,
+          originalError: typeof originalError === "string" ? originalError.slice(0, 500) : undefined,
+          transportError: commandId ? errorMessage(error).slice(0, 500) : undefined,
+        };
       }
       bridgeStatus("waiting");
       updatePanelContext();

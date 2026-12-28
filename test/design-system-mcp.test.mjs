@@ -972,3 +972,90 @@ test("older plugin cannot ignore risk options or turn a preview into a write", a
   await fails(h,batch,{...h.identity,steps:[{id:"move",action:"moveResizeReparent",input:{...args,acceptLossRisk:true}}]},/structure-warnings-v1/);
   assert.equal(h.events.length,0);
 });
+
+test("startBridge preserves the original plugin error across same-client result delivery failure", async t => {
+  const h = await fixture(t, {proxy:true});
+  const before = h.identity.contextId;
+  h.instance.resize = () => { throw Error("Original resize failure"); };
+  h.failDelivery = async body => {
+    assert.match(body.error,/Original resize failure/);
+    throw Error("Result transport failed");
+  };
+  const reply = await h.call(move,{nodeId:h.instance.id,width:44});
+  assert.equal(reply.isError,true);
+  const message = reply.content[0].text;
+  assert.match(message,/Original resize failure/);
+  assert.match(message,/Result transport failed/);
+  assert.doesNotMatch(message,/newer Figma|landed successfully/i);
+  assert.match(message,/unknown/i);
+  const status = await ok(h,"figma_bridge_status",{});
+  assert.notEqual(status.plugin.batchContextId,before);
+  assert.equal(status.bridge.recentReconnects.length,1);
+  assert.doesNotMatch(JSON.stringify(status),/Original resize failure|Result transport failed/);
+  assert.equal(h.events.length,1);
+});
+
+test("dropped success without owner acknowledgement stays unknown, clears queued writes and never replays", async t => {
+  const h = await fixture(t);
+  let release, entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  h.failDelivery = async () => {
+    entered();
+    await new Promise(resolve => { release = resolve; });
+    throw Error("Result delivery interrupted");
+  };
+  const first = h.call(move,{nodeId:h.instance.id,x:8});
+  await started;
+  const queued = h.call(move,{nodeId:h.other.id,x:9});
+  for (let i=0;i<50;i++) {
+    const status = await ok(h,"figma_bridge_status",{});
+    if (status.plugin.pendingCommandCount===2) break;
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  release();
+  const [one,two] = await Promise.all([first,queued]);
+  assert.ok(one.isError && two.isError);
+  assert.match(one.content[0].text,/delivery interrupted.*unknown/i);
+  assert.doesNotMatch(one.content[0].text,/landed successfully|was not dispatched/i);
+  assert.match(two.content[0].text,/not dispatched/i);
+  assert.doesNotMatch(two.content[0].text,/delivery interrupted/i);
+  assert.equal(h.instance.x,8);
+  assert.equal(h.other.x,0);
+  assert.equal(h.events.length,1);
+});
+
+test("when the owner received success a lost HTTP acknowledgement does not repeat or reverse the result", async t=>{
+  const h = await fixture(t);
+  h.loseAcknowledgement=true;
+  const result=await ok(h,move,{nodeId:h.instance.id,x:11});
+  assert.equal(result.node.x,11);
+  for (let i=0;i<80 && !h.lastConnect.reconnect;i++) await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(h.lastConnect.reconnect.phase,"result");
+  assert.equal(h.events.length,1);
+  assert.equal(h.undo,1);
+});
+
+test("older reconnects rotate contexts, bound status history and reject a displaced client's late retry", async t=>{
+  const h=await fixture(t,{omit:["reconnect-diagnostics-v1"]});
+  const connect = body => fetch(h.base+"/v1/connect",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+  const {clientId,info} = h.lastConnect;
+  for (let i=0;i<11;i++) {
+    const response=await connect({clientId,sessionId:"retry-"+i,info});
+    assert.ok(response.ok);
+    await response.text();
+  }
+  const status = await ok(h,"figma_bridge_status",{});
+  assert.equal(status.bridge.recentReconnects.length,8);
+  assert.ok(status.bridge.recentReconnects.every(s=>s.phase==="unknown"));
+  assert.match(status.warnings.join(" "),/unstable/i);
+  assert.ok(!JSON.stringify(status).includes(clientId));
+  assert.notEqual(status.plugin.batchContextId,h.identity.contextId);
+  await fails(h,batch,{...h.identity,steps:[{id:"a",action:"createFrame",input:{name:"No"}}]},/connection or page changed/);
+  const takeover=await connect({clientId:"other",sessionId:"other-session",info:{...info,pageName:"Other"}});
+  assert.ok(takeover.ok);
+  await takeover.text();
+  const late=await connect({clientId,sessionId:"late",info,reconnect:{previousSessionId:"retry-10"}});
+  assert.equal(late.status,409);
+  assert.match(await late.text(),/newer Figma/);
+  assert.equal((await ok(h,"figma_bridge_status",{})).plugin.pageName,"Other");
+});

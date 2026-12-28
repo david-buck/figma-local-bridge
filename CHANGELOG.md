@@ -7,6 +7,7 @@
 - Documented the [scratch-only vector feasibility check](docs/reference.md#vector-replacement-feasibility-check). Replacement remains on hold pending native override evidence.
 - Extended ordered batches with movement, duplication and variable binding. Fixed placed library overrides and allowed verified same-file component sources. See the [batch scratch check](docs/reference.md#scratch-check-for-batch-moves).
 - Added [read-only structural previews](docs/reference.md#structural-previews-and-warnings), guards for possible text or override loss and verified variant property links on duplication.
+- Distinguished same-client reconnects from takeovers. Preserved pending command errors, guarded stale sessions and added [bounded reconnect history and recovery guidance](docs/reference.md#connection-recovery).
 
 ## 1.1.0 — 2026-12-19
 

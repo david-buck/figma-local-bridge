@@ -3070,3 +3070,11 @@ test("four already-imported logo frames can become one native theme-and-mark var
   assert.equal(page.children[0].children[3].children[0].id, "logo:dark-icon");
   assert.deepEqual(result.completed.at(-1).createdNodeIds, ["instance:12:4-c"]);
 });
+
+test("a failed initial session check cannot run a write, including generic transport failures", async () => {
+  const {executeWithHeartbeat,figma} = await loadPluginHelpers({fetchImpl:async()=>{throw Error("Heartbeat offline");}});
+  const node={id:"1:1",type:"FRAME",x:4};
+  configurePage(figma,[node]);
+  await assert.rejects(executeWithHeartbeat("session",{name:"moveResizeReparent",input:{nodeId:node.id,x:80}}),/Heartbeat offline/);
+  assert.equal(node.x,4);
+});

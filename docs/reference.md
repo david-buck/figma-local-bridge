@@ -419,3 +419,13 @@ Check `structure-warnings-v1` on both sides. Run the read-only `figma_preview_st
 - For a variant duplicated inside its set, preview `propertyKeys`. The plugin snapshots up to 500 descendants, 40 levels and 100 linked layers, excluding internals of nested instances. It restores dropped references on matching cloned layers and verifies exact keys. If verification fails, it reports unretained keys and attempts to remove only the new copy. An oversized source stops before cloning.
 
 Desktop check on scratch only. Create a set with linked label, visibility and instance-swap properties. Duplicate one variant and toggle all three on a placed copy. Separately place both inherited and overridden text instances of two standalone mains. Preview combining, then moving a child out of a main. Check the sample against the actual placements. Verify an unacknowledged stop, then compare each instance before and after any authorised scratch edit. Native losses or retention must be observed separately.
+
+## Connection recovery
+
+With `reconnect-diagnostics-v1` the owner and plugin exchange a bounded error summary only for a reconnect. The original command error and the delivery error go to the matching pending request. A same-client reconnect rotates the session and batch context. A different client takes ownership and the displaced plugin stops. The old context cannot authorise another batch. An older plugin may have no diagnostic to send and an older owner may still describe any reconnect as a replacement.
+
+`figma_bridge_status` shows up to eight `bridge.recentReconnects` from the last five minutes, with time and phase only. Two or more produce an instability warning. Pause new writes, confirm one connection and the intended page, then refresh IDs, guards and batch context. The history is local to the owner process.
+
+- A queued command removed before dispatch was never sent.
+- A success received by the owner is acknowledged. Use its returned IDs and verify the intended change. A lost acknowledgement back to the plugin does not justify repeating a successful edit.
+- A dispatched command without an acknowledged result has an unknown outcome, even if there is an error report. Read back the affected IDs. For tracked compositions check `figma_operation_status` with the existing operation ID. Resume only missing work. No automatic replay occurs.

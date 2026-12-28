@@ -148,13 +148,25 @@ export async function openHost({ bundle = serverPath, owner = bundle, plugin = p
         if (body.info) body.info.capabilities = body.info.capabilities.filter((cap) => !omitted.has(cap));
         options.body = JSON.stringify(body);
       }
+      if (pathname === "/v1/result" && host.failDelivery) {
+        const fail = host.failDelivery;
+        delete host.failDelivery;
+        await fail(JSON.parse(options.body));
+      }
       if (pathname === "/v1/result" && host.alterReply) {
         const body = JSON.parse(options.body);
         host.alterReply(body.result);
         options.body = JSON.stringify(body);
       }
       const response = await fetch(host.base + pathname + search, { ...options, signal: abort.signal });
-      if (pathname === "/v1/connect") ready(response.ok);
+      if (pathname === "/v1/result" && host.loseAcknowledgement && response.ok) {
+        delete host.loseAcknowledgement;
+        throw Error("Lost result acknowledgement");
+      }
+      if (pathname === "/v1/connect" && response.ok) {
+        host.lastConnect = JSON.parse(options.body);
+        ready(true);
+      }
       if (pathname === "/v1/poll" && response.status === 200) {
         const { command } = await response.clone().json();
         host.events.push(command);

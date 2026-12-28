@@ -22,7 +22,7 @@ const operationHardTimeoutMs = 30 * 60_000;
 const bridgeVersion = "1.1.6";
 const trackedCompositionCapability = "tracked-composition-v1";
 const compositionImageCapability = "composition-image-audit-v2";
-const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1"];
+const sharedCapabilities = ["design-system-v1", "design-system-v2", "ordered-batch-v1", "ordered-batch-v2", "ordered-batch-v3", "constraints-v1", "compact-nodes-v1", "compact-writes-v1", "read-properties-v1", "layer-index-v1", "ordered-batch-edits-v1", "structure-warnings-v1", "reconnect-diagnostics-v1"];
 const exportDirectory = process.env.FIGMA_EXPORT_DIR ?? join(homedir(), "Pictures", "Figma MCP Exports");
 const preferencesDirectory = process.env.FIGMA_PREFERENCES_DIR ?? join(homedir(), ".figma-local-bridge");
 const preferencesPath = join(preferencesDirectory, "preferences.json");
@@ -38,6 +38,7 @@ if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
 
 const sessions = new Map();
 const replacedSessions = new Map();
+const recentReconnects = [];
 const operations = new Map();
 let bridgeRole = "starting";
 let bridgeListening = false;
@@ -108,14 +109,23 @@ function getSession(sessionId) {
 }
 
 function cleanReplacedSessions(now = Date.now()) {
-  for (const [sessionId, replacedAt] of replacedSessions) {
+  for (const [sessionId, { replacedAt }] of replacedSessions) {
     if (now - replacedAt > replacedSessionRetentionMs) replacedSessions.delete(sessionId);
   }
 }
 
-function sessionWasReplaced(sessionId) {
+function inactiveSession(response, sessionId) {
   cleanReplacedSessions();
-  return replacedSessions.has(sessionId);
+  const prior = replacedSessions.get(sessionId);
+  if (!prior) return json(response, 401, { error: "Unknown bridge session." });
+  return json(response, 409, { error: prior.sameClient
+    ? "This session was replaced on reconnect by the same Figma plugin."
+    : "This plugin session was replaced by a newer Figma connection." });
+}
+
+function reconnectHistory(now = Date.now()) {
+  return recentReconnects.filter((item) => now - item.time < 300000)
+    .map(({ time, phase }) => ({ at: new Date(time).toISOString(), phase }));
 }
 
 function cleanString(value, maxLength = 200) {
@@ -140,8 +150,8 @@ function updateSession(session, info) {
   session.info = { ...session.info, ...cleanSessionInfo(info) };
 }
 
-function rejectSession(session, message, status = 409, rememberReplacement = false) {
-  if (rememberReplacement) replacedSessions.set(session.sessionId, Date.now());
+function rejectSession(session, message, status = 409, rememberReplacement = false, reconnect) {
+  if (rememberReplacement) replacedSessions.set(session.sessionId, { replacedAt: Date.now(), sameClient: Boolean(reconnect) });
   if (session.poll) {
     clearTimeout(session.poll.timeout);
     json(session.poll.response, status, { error: message });
@@ -149,20 +159,27 @@ function rejectSession(session, message, status = 409, rememberReplacement = fal
   }
   for (const [id, pending] of session.pending) {
     clearTimeout(pending.timeout);
+    const queued = session.queue.some((command) => command.id === id);
+    // A diagnostic is never a result or a reason to replay. Only the exact
+    // dispatched command from this client's previous session sees the text.
+    const details = !queued && id === reconnect?.commandId
+      ? [reconnect.originalError, reconnect.transportError].map((v) => cleanString(v, 500)).filter(Boolean) : [];
+    const reason = [message, ...details].join(" ");
     if (pending.operation) {
       const dispatched = pending.operation.startedAt !== null;
       settleOperation(pending.operation, dispatched ? "unknown" : "failed", new Error(dispatched
-        ? `${message} The operation was dispatched, so its outcome is unknown. Inspect the affected Figma document before retrying.`
-        : `${message} The operation was not dispatched; no changes were made by this command.`));
+        ? `${reason} The operation was dispatched, so its outcome is unknown. Inspect the affected Figma document before retrying.`
+        : `${reason} The operation was not dispatched; no changes were made by this command.`));
     }
     else if (pending.batchPageId || pending.designNodeId) {
-      const queued = session.queue.some((command) => command.id === id);
       const kind = pending.batchPageId ? "batch" : "edit";
       pending.reject(new Error(queued
-        ? `${message} The ${kind} was not dispatched.`
-        : pending.batchPageId ? `${message} ${unknownBatchOutcome(pending.batchPageId)}`
-        : `${message} The dispatched edit outcome is unknown. Inspect node ${pending.designNodeId} before retrying.`));
-    } else pending.reject(new Error(message));
+        ? `${reason} The ${kind} was not dispatched.`
+        : pending.batchPageId ? `${reason} ${unknownBatchOutcome(pending.batchPageId)}`
+        : `${reason} The dispatched edit outcome is unknown. Inspect node ${pending.designNodeId} before retrying.`));
+    } else pending.reject(new Error(queued
+      ? `${reason} The command was not dispatched. No write was sent.`
+      : `${reason} The command was dispatched. Its outcome is unknown. Inspect the affected state before retrying.`));
   }
   session.pending.clear();
   session.queue.length = 0;
@@ -182,6 +199,7 @@ function bridgeStatusSnapshot() {
     bridge: {
       host, port, version: bridgeVersion, role: "owner", processId: process.pid, parentProcessId: launchParentPid,
       capabilities: [trackedCompositionCapability, ...sharedCapabilities],
+      recentReconnects: reconnectHistory(),
     },
     ...(session ? {
       plugin: {
@@ -420,10 +438,20 @@ function dequeuePendingCommand(session) {
 
 function addSession(body) {
   cleanReplacedSessions();
-  for (const prior of sessions.values()) {
-    rejectSession(prior, "A newer Figma plugin connection replaced this session.", 409, true);
-  }
   const now = Date.now();
+  for (const prior of sessions.values()) {
+    if (prior.clientId !== body.clientId) {
+      rejectSession(prior, "A newer Figma plugin connection replaced this session.", 409, true);
+      continue;
+    }
+    const supports = (info) => info?.capabilities?.includes("reconnect-diagnostics-v1");
+    const diagnostic = supports(prior.info) && supports(cleanSessionInfo(body.info)) &&
+      body.reconnect?.previousSessionId === prior.sessionId ? body.reconnect : {};
+    const phase = ["poll", "result", "command"].includes(diagnostic.phase) ? diagnostic.phase : "unknown";
+    recentReconnects.push({ time: now, phase });
+    if (recentReconnects.length > 8) recentReconnects.shift();
+    rejectSession(prior, "The same Figma plugin reconnected.", 409, true, diagnostic);
+  }
   const session = {
     sessionId: body.sessionId,
     clientId: body.clientId,
@@ -539,18 +567,21 @@ const bridge = http.createServer(async (request, response) => {
       const body = await readJson(request);
       if (typeof body.sessionId !== "string" || !body.sessionId.trim() || body.sessionId.length > 200) return json(response, 400, { error: "A valid sessionId is required." });
       if (typeof body.clientId !== "string" || !body.clientId.trim() || body.clientId.length > 200) return json(response, 400, { error: "A valid clientId is required." });
+      if (sessions.has(body.sessionId) || replacedSessions.has(body.sessionId)) {
+        return json(response, 409, { error: "This session was replaced or is already active. Open a fresh plugin session." });
+      }
+      // A delayed retry by a displaced plugin must not evict the new owner.
+      if (body.reconnect && [...sessions.values()].some((prior) => prior.clientId !== body.clientId)) {
+        return json(response, 409, { error: "This plugin session was replaced by a newer Figma connection." });
+      }
       addSession(body);
-      return json(response, 200, { ok: true });
+      return json(response, 200, { ok: true, capabilities: ["reconnect-diagnostics-v1"] });
     }
 
     if (request.method === "GET" && url.pathname === "/v1/poll") {
       const sessionId = url.searchParams.get("sessionId");
       const session = getSession(sessionId);
-      if (!session) {
-        const replaced = sessionWasReplaced(sessionId);
-        const error = replaced ? "This plugin session was replaced by a newer Figma connection." : "Unknown bridge session.";
-        return json(response, replaced ? 409 : 401, { error });
-      }
+      if (!session) return inactiveSession(response, sessionId);
       updateSession(session, {
         pageId: url.searchParams.get("pageId"),
         pageName: url.searchParams.get("pageName"),
@@ -585,10 +616,7 @@ const bridge = http.createServer(async (request, response) => {
     if (request.method === "POST" && url.pathname === "/v1/heartbeat") {
       const body = await readJson(request);
       const session = getSession(body.sessionId);
-      if (!session) {
-        const replaced = sessionWasReplaced(body.sessionId);
-        return json(response, replaced ? 409 : 401, { error: replaced ? "This plugin session was replaced by a newer Figma connection." : "Unknown bridge session." });
-      }
+      if (!session) return inactiveSession(response, body.sessionId);
       updateSession(session, body.info);
       return json(response, 204);
     }
@@ -596,10 +624,7 @@ const bridge = http.createServer(async (request, response) => {
     if (request.method === "POST" && url.pathname === "/v1/progress") {
       const body = await readJson(request);
       const session = getSession(body.sessionId);
-      if (!session) {
-        const replaced = sessionWasReplaced(body.sessionId);
-        return json(response, replaced ? 409 : 401, { error: replaced ? "This plugin session was replaced by a newer Figma connection." : "Unknown bridge session." });
-      }
+      if (!session) return inactiveSession(response, body.sessionId);
       updateSession(session, body.info);
       const pending = session.pending.get(body.id);
       if (!pending?.operation) return json(response, 404, { error: "No matching tracked operation." });
@@ -610,13 +635,11 @@ const bridge = http.createServer(async (request, response) => {
     if (request.method === "POST" && url.pathname === "/v1/result") {
       const body = await readJson(request);
       const session = getSession(body.sessionId);
-      if (!session) {
-        const replaced = sessionWasReplaced(body.sessionId);
-        return json(response, replaced ? 409 : 401, { error: replaced ? "This plugin session was replaced by a newer Figma connection." : "Unknown bridge session." });
-      }
+      if (!session) return inactiveSession(response, body.sessionId);
       updateSession(session, body.info);
       const pending = session.pending.get(body.id);
-      if (!pending) return json(response, 404, { error: "No matching command." });
+      if (!pending || session.queue.some((command) => command.id === body.id)) return json(response, 404, { error: "No matching command." });
+      if (typeof body.ok !== "boolean") return json(response, 400, { error: "A boolean command acknowledgement is required." });
       session.pending.delete(body.id);
       clearTimeout(pending.timeout);
       if (pending.operation) {
@@ -843,6 +866,9 @@ async function bridgeStatusForMcp() {
   const status = role === "owner" ? bridgeStatusSnapshot() : await proxyOwnerStatus();
   const { bridge, plugin } = status;
   const warnings = [];
+  if (bridge.recentReconnects?.length >= 2) {
+    warnings.push("Unstable plugin connection. Repeated reconnects in the last five minutes. Check the active page, refresh the batch context and inspect uncertain writes before continuing.");
+  }
   const missing = (side) => sharedCapabilities.filter((cap) => !side.capabilities?.includes(cap));
   const ownerMissing = missing(bridge);
   if (role === "proxy" && (bridge.version !== bridgeVersion || ownerMissing.length)) {
@@ -883,6 +909,7 @@ async function sendCommand(name, input, timeoutMs = 30_000) {
     }
     const target = designEditTarget(name, input);
     if (target && !error.ownerRejected) throw new Error(`${error.message} Edit outcome is unknown. Inspect node ${target} before retrying.`);
+    if (!error.ownerRejected) throw new Error(`${error.message} Command outcome is unknown. Inspect the affected state before retrying writes.`);
     throw error;
   }
 }
