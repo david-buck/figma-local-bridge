@@ -18,7 +18,7 @@ When multiple choices remain plausible, call `figma_resolve_design_choice`. If `
 
 For approved scratch verification, check matching versions and `vector-replacement-v1` on owner and plugin. Use standalone `figma_replace_vector_shapes` with fresh `contextId` and `pageId` from [bridge status](bridge-upgrades.md#check-the-active-owner). Give each of 1–12 `items` a local VECTOR `nodeId`, its exact `expectedName` and a trusted absolute `.svg` path in `path`. Target the original filled vector outside instances. Use one simple closed path, or `outlineStroke:true` for one unfilled stroke. The tool keeps x/y and requires matching tight bounds unless you explicitly approve the artwork's intrinsic size with `bounds:"intrinsic"`.
 
-Check the same placed child IDs, colour aliases and overrides after propagation and reopening. The native experiment covered three fixtures. End-to-end Desktop acceptance is pending. On failure keep completed, uncertain, temporary and unattempted IDs. Never swap the original or reconstruct overrides to recover.
+Check the same placed child IDs, colour aliases and overrides after propagation and reopening. The actual Desktop command passed three native fixture replacements with retained IDs, variables and overrides. Native undo restored the prior rendered artwork byte-for-byte; its cloud-sync/reopen check remains outstanding, so run the manual scratch check before wider use. On failure keep completed, uncertain, temporary and unattempted IDs. Never swap the original or reconstruct overrides to recover.
 
 ## Build and place
 

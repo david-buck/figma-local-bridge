@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-- Added [`figma_replace_vector_shapes`](docs/reference.md#replace-vector-shapes-in-place) with `vector-replacement-v1` on both sides. It checks trusted local SVGs and temporary geometry before editing original vectors in place. A separate Desktop experiment preserved inherited variable colours and red overrides through a full draft reopen in three cases. The new tool still needs the [end-to-end Desktop check](docs/reference.md#manual-vector-test), including refusal, cleanup, placement, override persistence and undo.
+## 1.3.0 — 2026-12-31
+
+- Added [`figma_replace_vector_shapes`](docs/reference.md#replace-vector-shapes-in-place) with `vector-replacement-v1` on both sides. Replace simple local SVG vector geometry on the original Figma layer without recreating the layer or detaching its instances. Matching tight bounds are the default; intrinsic dimensions and outlining an unfilled stroke are explicit options.
+- Guard all targets, rehearse each edit on temporary artwork, verify cleanup and report precisely which writes completed or remain uncertain. Accept Figma’s explicitly invisible SVG wrapper fills while continuing to reject visible/mixed wrapper fills and compound artwork.
+- Native Figma Desktop command tests passed same-size, intrinsic-size and outlined-stroke changes on three mains and six placed instances. All nine vector IDs, constraints and fills/aliases survived; unsupported compound artwork was refused with no changes or debris. Pixel checks confirmed true shape changes and a variable-colour update changed inherited paint only.
+- The earlier independent native geometry experiment survived a full draft reopen. Native undo restored the prior rendered pixels exactly, with IDs and node count unchanged. The new command’s cloud-sync/reopen check remains outstanding; use a disposable draft to verify this before wider use. See the [manual vector test](docs/reference.md#manual-vector-test). Restart bridge and plugin together.
 
 ## 1.2.0 — 2026-12-29
 

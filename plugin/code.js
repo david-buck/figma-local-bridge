@@ -1,7 +1,7 @@
 let bridgeGeneration = 0;
 let panelChannel;
 const bridgeUrl = "http://localhost:3846";
-const pluginVersion = "1.2.0";
+const pluginVersion = "1.3.0";
 const bridgeClientId = `figma-client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const designEdits = new Set(["setVariableMode", "setInstanceExposure", "addVariantInteractions", "setConstraints"]);
 const mutatingCommands = new Set([
