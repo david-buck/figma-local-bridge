@@ -3122,6 +3122,25 @@ test("vector replacement verifies all three native write paths on disposable geo
   }
 });
 
+test("native SVG import permits only invisible wrapper fills", async () => {
+  const wrapperPaint = { type: "SOLID", visible: false, opacity: 1, color: { r: 1, g: 1, b: 1 } };
+  const h = await vectorFixture();
+  h.onImport = (_n, frame) => { frame.fills = [wrapperPaint]; };
+  const accepted = await h.run();
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(accepted.completed.length, 3);
+  assert.deepEqual(accepted.uncertainTemporaryNodeIds, []);
+  for (const fills of [[{ ...wrapperPaint, visible: true }], [{ ...wrapperPaint, visible: undefined }], Symbol("mixed")]) {
+    const bad = await vectorFixture();
+    bad.onImport = (_n, frame, i) => { if (i === 2) frame.fills = fills; };
+    const rejected = await bad.run();
+    assert.equal(rejected.failed?.phase, "import");
+    assert.deepEqual(rejected.unattemptedNodeIds, bad.ids);
+    assert.deepEqual(bad.writes, []);
+    assert.deepEqual(rejected.uncertainTemporaryNodeIds, []);
+  }
+});
+
 test("vector replacement rejects duplicate, oversized and unsafe wire inputs before creating nodes", async () => {
   const h = await vectorFixture();
   const original = h.items[1];

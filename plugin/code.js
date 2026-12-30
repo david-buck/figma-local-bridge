@@ -4117,7 +4117,8 @@ async function prepareVectorShape(plan, checkContext, uncertain) {
   try {
     const frame = create(() => figma.createNodeFromSvg(item.svg));
     if (frame.type !== "FRAME" || frame.children.length !== 1 || frame.children[0].type !== "VECTOR" ||
-        frame.fills?.length || frame.strokes?.length || frame.effects?.length || frame.isMask) {
+        !Array.isArray(frame.fills) || frame.fills.some((paint) => paint.visible !== false) ||
+        frame.strokes?.length || frame.effects?.length || frame.isMask) {
       throw new Error("SVG must reduce to one VECTOR in a plain frame. Simplify the file before retrying.");
     }
     translationOnly(frame);
