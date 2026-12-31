@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.3.1 — 2026-12-31
+
 - Clarified workflow guidance for rechecking the active page before standalone creation or composition and verifying the resulting parent, reading client-saved results instead of rerunning calls, locating imported SVG vector children, and unsupported asset/page deletions. Documented the optional local project conventions file and preserving it across skill upgrades. Documentation only; no bridge or plugin tool changes.
 
 ## 1.3.0 — 2026-12-31
