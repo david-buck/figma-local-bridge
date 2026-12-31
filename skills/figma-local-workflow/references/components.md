@@ -14,6 +14,10 @@ When multiple choices remain plausible, call `figma_resolve_design_choice`. If `
 4. Treat the returned instances as possible impact. Check `incomplete` and `samplePartial`. A sample cannot establish all losses. Do not set `acceptLossRisk:true` merely to clear a stop. Confirm the intended scope and acceptable loss first. Without adequate evidence, preserve the source and explain the uncertainty.
 5. Try one item on authorised scratch work. Compare the same instance IDs afterwards, including unchanged neighbours, direct and nested overrides, styles, text, bounds, aliases and property links. Check native behaviour in Desktop when bridge evidence is incomplete.
 
+## Import artwork and identify the vector
+
+Use `figma_import_svg` with the absolute `path` to an approved, trusted SVG file, or `figma_import_svg_files` for multiple files. Never retype or paste SVG markup into a call. The import returns the enclosing FRAME, not the vector itself. Read that frame's descendants with `figma_query_page_nodes` (a narrow frame-name selector and `VECTOR` descendant filter, or a bounded hierarchy read); confirm the returned vector's ancestry reaches the exact imported frame ID. Inspect the vector's fills and bounds by its own ID before binding its colour or replacing its shape. Do not bind the wrapper's fill or pass the wrapper to the vector-replacement tool.
+
 ## Replace vector shapes
 
 For approved scratch verification, check matching versions and `vector-replacement-v1` on owner and plugin. Use standalone `figma_replace_vector_shapes` with fresh `contextId` and `pageId` from [bridge status](bridge-upgrades.md#check-the-active-owner). Give each of 1–12 `items` a local VECTOR `nodeId`, its exact `expectedName` and a trusted absolute `.svg` path in `path`. Target the original filled vector outside instances. Use one simple closed path, or `outlineStroke:true` for one unfilled stroke. The tool keeps x/y and requires matching tight bounds unless you explicitly approve the artwork's intrinsic size with `bounds:"intrinsic"`.
@@ -39,6 +43,10 @@ With `design-system-v2`, read exact IDs with no projection for these checks.
 - After `figma_set_variable_mode`, query parent and child with `collectionId`. Test two distinct modes on a visible bound fill. Compare explicit and resolved IDs on both, override the child and clear its mode to verify inheritance. One mode leaves switching unverified.
 - `figma_set_instance_exposure` verifies the definition flag. Follow actual `exposedInstances` IDs from a placed consumer. Check `mainComponentId` and `propertyKeys` at every hop. Confirm another instance remains unchanged.
 - After uncertain `figma_add_variant_interactions`, inspect source `interactions`, destinations, duplicates and conflicts. Add only missing connections. Check hover, press and reversion in Present.
+
+## Deletion limits
+
+The bridge can remove an explicitly identified current-page scene node with `figma_delete_node`, including its descendants. It cannot delete document variables, variable collections, styles (paint, text or effect), or pages. These are not scene-node deletion targets. If such cleanup is needed, identify the exact assets or page for the user and ask them to remove them in Figma Desktop. Unbinding a variable or clearing a node's style is not deletion of that asset.
 
 ## Resize reusable overlays
 

@@ -1,5 +1,9 @@
 # Bridge upgrades and recovery
 
+## Preserve local project guidance
+
+Before updating or reinstalling the workflow skill, preserve any existing local `references/project.md` and restore it unchanged in the updated skill. It contains project-specific naming and conventions, is optional, and is deliberately not shipped. Do not include it in the repository or release package, or overwrite it with generic guidance.
+
 ## Check the active owner
 
 Run `figma_bridge_status`. Compare the calling tool schema, `mcpProcess.role`, `bridge.processId`, owner and plugin versions, capabilities and warnings. A proxy can restart while an old listener stays active. On macOS, check the actual port and substitute the listener and parent PIDs in the second command.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Clarified workflow guidance for rechecking the active page before standalone creation or composition and verifying the resulting parent, reading client-saved results instead of rerunning calls, locating imported SVG vector children, and unsupported asset/page deletions. Documented the optional local project conventions file and preserving it across skill upgrades. Documentation only; no bridge or plugin tool changes.
+
 ## 1.3.0 — 2026-12-31
 
 - Added [`figma_replace_vector_shapes`](docs/reference.md#replace-vector-shapes-in-place) with `vector-replacement-v1` on both sides. Replace simple local SVG vector geometry on the original Figma layer without recreating the layer or detaching its instances. Matching tight bounds are the default; intrinsic dimensions and outlining an unfilled stroke are explicit options.
